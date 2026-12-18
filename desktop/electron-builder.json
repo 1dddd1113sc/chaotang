@@ -1,0 +1,21 @@
+{
+  "appId": "local.yzg2.offline",
+  "productName": "Huangdi Growth Plan 2",
+  "electronVersion": "33.2.1",
+  "asar": true,
+  "npmRebuild": false,
+  "compression": "maximum",
+  "files": ["main.js", "preload.js", "package.json"],
+  "extraResources": [
+    { "from": "game", "to": "game" },
+    { "from": "sidecar", "to": "sidecar" }
+  ],
+  "win": {
+    "signAndEditExecutable": false,
+    "target": ["portable"],
+    "artifactName": "Huangdi-Growth-Plan2-${version}-portable.exe"
+  },
+  "portable": {
+    "artifactName": "Huangdi-Growth-Plan2-${version}-portable.exe"
+  }
+}

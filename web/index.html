@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>皇帝养成 · 御览</title>
+  <!-- 图标：浏览器默认会去讨 /favicon.ico，缺一个就每次首屏 console 报 404。
+       直接指到已有机位，省一个请求也省一条红字。 -->
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <style>
+    :root {
+      --xuan: #14100c;        /* 玄色主底 */
+      --xuan2: #1d1712;
+      --zhu: #9e2b25;         /* 朱红 */
+      --jin: #c9a45c;         /* 金 */
+      --jin-dim: #8a744a;
+      --ink: #e8ddc8;         /* 宣纸字色 */
+      --ink-dim: #a89a80;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body, #app { height: 100%; }
+    body {
+      background: var(--xuan);
+      color: var(--ink);
+      font-family: "Noto Serif SC", "STSong", "SimSun", serif;
+      overflow: hidden;
+    }
+    a { color: var(--jin); text-decoration: none; }
+    ::-webkit-scrollbar { width: 8px; }
+    ::-webkit-scrollbar-thumb { background: var(--jin-dim); border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

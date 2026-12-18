@@ -1,0 +1,16 @@
+{
+  "name": "yzg2-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "main": "main.js",
+  "description": "YZG2 AI Court desktop shell (Electron)",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "electron . --smoke",
+    "build": "electron-builder --win"
+  },
+  "devDependencies": {
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8"
+  }
+}

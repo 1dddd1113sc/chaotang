@@ -1,0 +1,128 @@
+/* ─────────────────────────────────────────────────────────────
+ * ui-skin.css —— UI 皮肤切换（全局，不参与 scoped 编译）
+ *
+ *   html[data-ui-skin="css"]   纯 CSS 重绘（默认，零图片依赖）
+ *   html[data-ui-skin="orig"]  原版贴图（mirror 抽出的 assets/ui/*）
+ *
+ * 贴图来源：tools/wire_ui.py 从 mirror/game/resource/assets/gameModule 抽取。
+ * 开关入口：对话框右上角「皮」按钮 / api.js toggleUiSkin()
+ * ───────────────────────────────────────────────────────────── */
+
+/* 原版贴图：对话框底
+ * 注：duihuakuang.png(dialogueUI_cnt_bg) 实测几乎全黑,不适合当底;
+ *     改用 duihuakuang_alt.png(960x115 红棕边框 + 金色卷草纹,框内半透明)。 */
+html[data-ui-skin="orig"] .duihuakuang {
+  background: url('/assets/ui/duihuakuang_alt.png') center / 100% 100% no-repeat,
+              linear-gradient(180deg, rgba(35, 28, 20, .92), rgba(24, 19, 14, .94));
+  border-color: transparent;
+  outline-color: transparent;
+  box-shadow: 0 10px 34px rgba(0, 0, 0, .55);
+  padding: 1.2rem 2rem;
+  image-rendering: auto;
+}
+
+/* 原版贴图：说话人旗标
+ * 教训:整幅铺 juanzhou.png 会把长官职名挤坏 —— 实测
+ *      「司礼监掌印太监 龚肃兴」几乎不可读。故贴图只做左端装饰,名字留白。
+ * 注:jianying.png 实测是人形剪影,不是旗标饰条,不用。 */
+html[data-ui-skin="orig"] .name-flag {
+  background:
+    url('/assets/ui/juanzhou.png') left center / auto 200% no-repeat,
+    linear-gradient(180deg, #b03a30, #7e2019);
+  background-clip: padding-box;
+  border-color: rgba(201, 164, 92, .55);
+  clip-path: none;
+  padding-left: 3rem;
+  min-height: 1.6rem;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .85);
+  letter-spacing: .02em;
+}
+
+/* 原版贴图：奏折面板（MemorialDesk 用） */
+html[data-ui-skin="orig"] .panel-body {
+  background-image: url('/assets/ui/zouzhe.jpg');
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
+/* 原版贴图：名册卡片用内框 */
+html[data-ui-skin="orig"] .icon-wrap.small {
+  background:
+    url('/assets/ui/neikuang.png') center / 100% 100% no-repeat,
+    linear-gradient(180deg, #241d16 0%, #120e09 100%);
+}
+
+/* ─────────────────────────────────────────────────────────────
+ * 场景页骨架（全局）
+ *
+ * 用户反馈：「按钮位置已经遮挡板，把整个游戏的图片全部遮挡了」。
+ * 根因是各 view 各自复制了一份 .scene-page，全都铺着一层
+ *   linear-gradient(180deg, rgba(...,.8), rgba(...,.9))
+ * 的**全屏深色遮罩**——等于把场景背景图整幅涂黑，图只能隐约透出来。
+ *
+ * 改法：遮罩只在顶栏/底部渐变，中间留亮，让画面当主角；
+ * 按钮一律墨底金边，不再用亮宣纸底（亮块在深色画上像打补丁）。
+ *
+ * ⚠ 用 :where() 把优先级压到 0，这样各 view 里 scoped 的同名规则
+ *   仍然能局部覆盖（scoped 会加 [data-v-xxx]，本来就更高）。
+ *   这里只是给"没写/写错"的页面兜底一套正确默认值。
+ * ───────────────────────────────────────────────────────────── */
+
+:where(.scene-page, .palace) {
+  /* 用户再反馈：「画面不要昏暗的，画面昏暗的是被遮挡了」——
+     病根就是这层全屏遮罩。改成只保两头：顶栏下沿一条、底部抽屉上沿一条，
+     中间整段全透明,让场景图原亮度见人。不再对整页乘一层灰。 */
+  background-image:
+    linear-gradient(180deg,
+      rgba(14, 10, 6, .80) 0%,
+      rgba(14, 10, 6, .30) 7%,
+      rgba(14, 10, 6, 0) 13%,
+      rgba(14, 10, 6, 0) 74%,
+      rgba(10, 7, 4, .55) 88%,
+      rgba(10, 7, 4, .80) 100%),
+    var(--bg);
+  background-position: center, center;
+  background-size: cover, cover;
+  background-repeat: no-repeat, no-repeat;
+  background-color: #171208;
+}
+
+/* 顶栏：不再是实心横条，改为向下淡出的薄纱 */
+:where(.scene-page, .palace) > :where(.topbar) {
+  background: linear-gradient(180deg,
+    rgba(14, 10, 6, .90) 0%,
+    rgba(14, 10, 6, .55) 62%,
+    transparent 100%);
+  border-bottom: none;
+  position: relative;
+  z-index: 20;
+  flex-shrink: 0;
+}
+:where(.scene-page, .palace) > :where(.topbar) :where(.title) {
+  text-shadow: 0 1px 8px rgba(0, 0, 0, .95);
+}
+
+/* 正文区：可滚动但不压背景权重 */
+:where(.scene-page) > :where(.body) {
+  overflow-y: auto;
+  padding-top: .9rem;
+}
+
+/* 通用小按钮（各页零星写的裸 button 兜底）：墨底金边 */
+:where(.scene-page) button:not([class]) {
+  background: linear-gradient(180deg, rgba(48, 37, 24, .90), rgba(24, 18, 11, .92));
+  border: 1px solid rgba(201, 164, 92, .48);
+  border-radius: 3px;
+  color: var(--jin);
+  font-family: inherit;
+  font-size: .84rem;
+  letter-spacing: .08em;
+  padding: .3rem .8rem;
+  cursor: pointer;
+  transition: border-color .18s ease, background .18s ease;
+}
+:where(.scene-page) button:not([class]):hover {
+  border-color: var(--jin);
+  background: linear-gradient(180deg, rgba(68, 53, 33, .94), rgba(34, 26, 16, .95));
+}

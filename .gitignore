@@ -1,0 +1,67 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Node
+node_modules/
+web/dist/
+desktop/dist/
+desktop/out/
+*.tsbuildinfo
+
+# Runtime state and private data
+saves/
+memory/
+snapshots/
+pending_queue/
+schema_capture/
+var/
+briefs/
+starter/
+pending_write.json
+world_journal.jsonl
+*.log
+.pending.lock
+
+# External/reference data packs: never commit these
+tables/
+game_raw/
+mirror/
+replica_data/
+web/public/assets/*
+!web/public/assets/README.md
+
+# Local model and gateway credentials
+.env
+.env.*
+llm_config.json
+model-settings.json
+gateway-ledger/
+*secret*
+*key*.json
+*key*.txt
+
+# Build, release, captures and scratch artifacts
+release/
+build/
+captures/
+deliverables/
+tmp/
+_tmp*/
+_audit*/
+_archive/
+_saves_dev/
+_prompt_ref/
+desktop/.smoke-profile/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
