@@ -27,6 +27,7 @@ class PublicSmokeTest(unittest.TestCase):
                 "YZG2_MEM_DIR": str(runtime / "memory"),
                 "YZG2_JOURNAL": str(runtime / "world_journal.jsonl"),
                 "YZG2_GW_LEDGER": str(runtime / "gateway-ledger"),
+                "YZG2_LLM_CONFIG": str(runtime / "llm_config.json"),
                 "YZG2_API_MOCK": "1",
                 "YZG2_API_TOKEN": "smoke-token",
                 "YZG2_NO_HISTORY": "1",
@@ -78,6 +79,106 @@ class PublicSmokeTest(unittest.TestCase):
         rolled = save_store.rollback("smoke")
         self.assertEqual(rolled["rev"], 3)
         self.assertEqual(save_store.load("smoke")["arch"]["data_100"], "first")
+
+    def test_chancellor_replaced_before_approval(self):
+        import agents
+        import save_store
+        import state_decoder
+        from yzg2_agent import api
+
+        slot = "chancellor-replaced"
+        office = agents.office_of("chancellor")
+
+        def game_state(person):
+            return {
+                "UserInfoManager": {
+                    "guohao": "试国",
+                    "xing": "刘",
+                    "name": "皇帝",
+                    "year": 1,
+                    "month": 3,
+                    "shuilv": 2,
+                },
+                "roleManagr": {"dataMap": [person]},
+            }
+
+        def archive(person):
+            return {
+                "data_100": state_decoder.encode_state(
+                    state_decoder.compress_state(game_state(person))
+                ),
+                "title_100": json.dumps({"guohao": "试国", "s_time": 1}),
+            }
+
+        predecessor = {
+            "id": 41, "name": "刘丞相", "type": 1, "guanzhi": office,
+            "state": 0, "shouming": 50,
+        }
+        successor = {
+            "id": 42, "name": "继任丞相", "type": 1, "guanzhi": office,
+            "state": 0, "shouming": 50,
+        }
+        save_store.save(slot, archive(predecessor), label="试国")
+
+        with patch.object(save_store, "active_slot", return_value=slot):
+            staged = api._stage_direct({
+                "slot": slot,
+                "expect_rev": save_store.load(slot)["rev"],
+                "intent": {
+                    "agent": "role:41",
+                    "action": "adjust_tax",
+                    "level": 1,
+                },
+            })
+            self.assertTrue(staged["ok"], staged)
+
+            current = save_store.load(slot)
+            replacement = archive(successor)
+            save_store.save(
+                slot, replacement, label=current["label"],
+                expect_rev=current["rev"],
+            )
+
+            current = save_store.load(slot)
+            stale = save_store.apply_intents(
+                slot, staged["intents"], expect_rev=current["rev"]
+            )
+            self.assertFalse(stale["applied"])
+            self.assertIn("拟办人、职务或朝代已变", stale["rejected"][0]["reason"])
+            self.assertEqual(stale["rev"], current["rev"])
+            unchanged = save_store.load(slot)
+            self.assertEqual(unchanged["rev"], current["rev"])
+            self.assertEqual(
+                state_decoder.decode_state(unchanged["arch"]["data_100"])[
+                    "UserInfoManager"
+                ]["shuilv"],
+                2,
+            )
+
+            restaged = api._stage_direct({
+                "slot": slot,
+                "expect_rev": unchanged["rev"],
+                "intent": {
+                    "agent": "role:42",
+                    "action": "adjust_tax",
+                    "level": 1,
+                },
+            })
+            self.assertTrue(restaged["ok"], restaged)
+            latest = save_store.load(slot)
+            applied = save_store.apply_intents(
+                slot, restaged["intents"], expect_rev=latest["rev"]
+            )
+
+        self.assertEqual(len(applied["applied"]), 1)
+        final = save_store.load(slot)
+        self.assertEqual(final["rev"], latest["rev"] + 1)
+        self.assertEqual(
+            state_decoder.decode_state(final["arch"]["data_100"])[
+                "UserInfoManager"
+            ]["shuilv"],
+            1,
+        )
 
     def test_api_smoke_without_reference_pack(self):
         import yzg2_agent.api as api
