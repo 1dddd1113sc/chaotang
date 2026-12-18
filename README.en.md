@@ -10,7 +10,7 @@
 
 [![CI](https://github.com/1dddd1113sc/yzg2-ai-court/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/1dddd1113sc/yzg2-ai-court/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4af69.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.12%2B-3670A0.svg?logo=python&logoColor=white)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3670A0.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
 [![Electron](https://img.shields.io/badge/Electron-desktop-47848f.svg?logo=electron&logoColor=white)](https://www.electronjs.org/)
 
