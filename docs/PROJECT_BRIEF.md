@@ -2,6 +2,8 @@
 
 **朝堂 · Chaotang** · 历史策略模拟 · 多智能体游戏引擎 · MIT 开源
 
+> 预发行版：`v0.1.0-pre.1` · 公开技术预览 · 更新于 2026-12-20
+
 [返回首页](../README.md) · [技术架构](ARCHITECTURE.md) · [运行指南](DEVELOPMENT.md) · [开源范围](DATA_PACK.md)
 
 ## 一、玩家手里的那支朱笔

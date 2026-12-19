@@ -16,7 +16,7 @@
 目录解析顺序
 ------------
 1. ``YZG2_SAVE_DIR``（测试/运维覆写）
-2. ``%APPDATA%/RoyalLineage/saves``（Windows）/ ``~/.local/share/RoyalLineage/saves``
+2. ``%APPDATA%/Chaotang/saves``（Windows）/ ``~/.local/share/Chaotang/saves``
 3. ``<YZG2_ROOT>/saves``（退化）
 
 与既有模块的关系：``world_edit`` 仍是"御案"（暂存意图），本模块是"玉牒"（正式落档）。
@@ -40,6 +40,7 @@ if _ROOT not in sys.path:
 
 import state_decoder as sd          # noqa: E402
 import actions                      # noqa: E402
+from core.paths import save_dir as resolve_save_dir  # noqa: E402
 
 SCHEMA_VERSION = 1
 DEFAULT_SLOT = "game_100"           # 与游戏活动档同名，便于老档导入
@@ -74,14 +75,7 @@ class SaveConflict(SaveError):
 # ============================================================
 
 def save_dir() -> str:
-    d = os.environ.get("YZG2_SAVE_DIR")
-    if d:
-        return d
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        return os.path.join(appdata, "RoyalLineage", "saves")
-    return os.path.join(os.path.expanduser("~"), ".local", "share",
-                        "RoyalLineage", "saves")
+    return str(resolve_save_dir())
 
 
 def _ensure_dir(path: str) -> str:
@@ -622,7 +616,7 @@ if __name__ == "__main__":
     print("=" * 62)
     print("save_store.py 自检（临时目录，不碰真实档）")
     print("=" * 62)
-    os.environ["YZG2_SAVE_DIR"] = tempfile.mkdtemp(prefix="yzg2_store_")
+    os.environ["YZG2_SAVE_DIR"] = tempfile.mkdtemp(prefix="chaotang_store_")
     print("存档目录:", save_dir())
 
     # v0 → v1 迁移

@@ -252,7 +252,7 @@ def extract_usage(payload: dict, messages: list) -> dict:
 # ------------------------------------------------------------
 
 class GwHandler(BaseHTTPRequestHandler):
-    server_version = "yzg2-gateway/0.1"
+    server_version = "chaotang-gateway/0.1"
 
     def log_message(self, fmt, *args):
         sys.stderr.write("[gw] %s\n" % (fmt % args,))
@@ -411,7 +411,7 @@ def serve(port: int = 8650, host: str = "0.0.0.0"):
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="yzg2 LLM 中转服务（M2.5）")
+    ap = argparse.ArgumentParser(description="朝堂 LLM 中转服务（M2.5）")
     ap.add_argument("--port", type=int, default=8650)
     ap.add_argument("--host", default="0.0.0.0")
     a = ap.parse_args()

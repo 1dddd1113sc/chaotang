@@ -59,10 +59,10 @@ py -3 -X utf8 -B -m yzg2_agent.api --port 8641
 
 ```powershell
 $env:YZG2_ROOT = (Get-Location).Path
-$env:YZG2_SAVE_DIR = "$env:TEMP\yzg2-dev\saves"
-$env:YZG2_WRITE_ROOT = "$env:TEMP\yzg2-dev\runtime"
-$env:YZG2_MEM_DIR = "$env:TEMP\yzg2-dev\memory"
-$env:YZG2_JOURNAL = "$env:TEMP\yzg2-dev\world_journal.jsonl"
+$env:YZG2_SAVE_DIR = "$env:TEMP\chaotang-dev\saves"
+$env:YZG2_WRITE_ROOT = "$env:TEMP\chaotang-dev\runtime"
+$env:YZG2_MEM_DIR = "$env:TEMP\chaotang-dev\memory"
+$env:YZG2_JOURNAL = "$env:TEMP\chaotang-dev\world_journal.jsonl"
 $env:YZG2_NO_HISTORY = "1"
 ```
 

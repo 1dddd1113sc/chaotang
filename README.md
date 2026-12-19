@@ -6,9 +6,10 @@
 
 [English](README.en.md) · [运行换相实验](#换相实验) · [阅读项目书](docs/PROJECT_BRIEF.md) · [深入引擎](docs/ARCHITECTURE.md)
 
-<img src="docs/assets/ai-court-hero.png" alt="五位朝臣在殿中候旨的水墨长卷" width="100%" />
+<img src="docs/assets/chaotang-hero.png" alt="五位朝臣在殿中候旨的水墨长卷" width="100%" />
 
 [![CI](https://github.com/1dddd1113sc/chaotang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/1dddd1113sc/chaotang/actions/workflows/ci.yml)
+[![Pre-release](https://img.shields.io/badge/release-v0.1.0--pre.1-d4af69.svg)](https://github.com/1dddd1113sc/chaotang/releases/tag/v0.1.0-pre.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4af69.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3670A0.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
@@ -21,6 +22,8 @@
 > 案上的奏折还在。现在落下朱批，算谁的主张？
 
 **朝堂（Chaotang）**是一套面向历史策略游戏的开源多智能体引擎。五位 AI 大臣可以查国情、答问、拟奏。你决定是否准奏，规则引擎再核对眼下的朝局。**新相有权议税，却不能替前任署名。**
+
+当前为 [`v0.1.0-pre.1` 公开技术预览版](https://github.com/1dddd1113sc/chaotang/releases/tag/v0.1.0-pre.1)：开放可复现的引擎源码、架构文档与验证样例，不附带受限参考数据或原版游戏素材。
 
 ## 换相实验
 

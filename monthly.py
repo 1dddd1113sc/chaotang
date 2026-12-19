@@ -312,8 +312,7 @@ def _nubi_create():
         import json
         import os
         try:
-            with open(os.path.join(
-                    os.environ.get("YZG2_ROOT", os.path.dirname(os.path.abspath(__file__))),
+            with open(os.path.join(os.environ.get("YZG2_ROOT", os.path.dirname(os.path.abspath(__file__))),
                                    "tables", "cd_nubi__create.json"), encoding="utf-8") as f:
                 t = json.load(f)
             _NC["nubi_create"] = {int(k): v for k, v in t.items() if isinstance(v, dict)}

@@ -1,9 +1,9 @@
 {
   "name": "chaotang-desktop",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.0-pre.1",
   "main": "main.js",
-  "description": "Chaotang desktop shell (Electron)",
+  "description": "朝堂 · Chaotang 本地桌面壳（Electron）",
   "scripts": {
     "start": "electron .",
     "smoke": "electron . --smoke",

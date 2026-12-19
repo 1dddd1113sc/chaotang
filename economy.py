@@ -152,9 +152,7 @@ def _tables():
     if not _CACHE:
         import json
         import os
-        root = os.path.join(
-            os.environ.get("YZG2_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            "tables")
+        root = os.path.join(os.environ.get("YZG2_ROOT", os.path.dirname(os.path.abspath(__file__))), "tables")
 
         def _ld(name):
             try:
@@ -345,8 +343,8 @@ def monthly_node(deep):
 
 if __name__ == "__main__":
     import os, sys
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    os.environ.setdefault("YZG2_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    os.environ.setdefault("YZG2_ROOT", os.path.dirname(os.path.abspath(__file__)))
     import make_brief
     deep, src = make_brief.deep_state()
     print("数据源:", src)

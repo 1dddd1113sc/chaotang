@@ -103,7 +103,7 @@ class GameState:
 
     @classmethod
     def from_save_file(cls, path):
-        """读 `%APPDATA%\\RoyalLineage\\saves\\game_<slot>.json` 这类整档文件。"""
+        """读 `%APPDATA%\\Chaotang\\saves\\game_<slot>.json` 这类整档文件。"""
         with open(path, encoding="utf-8") as f:
             container = json.load(f)
         if not isinstance(container, dict):
@@ -253,6 +253,5 @@ def load(path=None):
 
 
 def default_save_path(slot=DEFAULT_SLOT):
-    base = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
-                        "RoyalLineage", "saves")
-    return os.path.join(base, "game_%s.json" % slot)
+    from core.paths import resolve_save_file
+    return str(resolve_save_file("game_%s" % slot))
