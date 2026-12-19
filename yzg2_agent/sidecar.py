@@ -14,7 +14,7 @@
 
 打包
 ----
-    pyinstaller --onefile --name yzg2-sidecar sidecar.spec
+    pyinstaller --onefile --name chaotang-sidecar sidecar.spec
     （见 build_sidecar.ps1）
 """
 from __future__ import annotations

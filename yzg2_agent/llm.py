@@ -1230,7 +1230,7 @@ if __name__ == "__main__":
     r: list = []
     llm = MockLLM(recorder=r)
     res = llm.chat([
-        {"role": "system", "content": "你扮演《皇帝养成》里的「丞相」。"},
+        {"role": "system", "content": "你扮演朝堂中的「丞相」。"},
         {"role": "user", "content": "丞相，国库几何？"},
     ])
     print("输出:", res.text)

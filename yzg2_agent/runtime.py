@@ -331,7 +331,7 @@ class Agent:
                 overrides=self.config)
         spec = self.spec
         parts = [
-            f"你扮演《皇帝养成》里的「{spec['名号']}」。",
+            f"你扮演朝堂中的「{spec['名号']}」。",
             f"说话口吻：{self.config.get('口吻') or spec.get('口吻', '奏对体')}。",
         ]
         if spec.get("固定人设"):

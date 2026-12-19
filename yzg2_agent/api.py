@@ -1606,7 +1606,7 @@ def _pub_meta(meta: dict) -> dict:
 # ------------------------------------------------------------
 
 class ApiHandler(BaseHTTPRequestHandler):
-    server_version = "yzg2-api/0.1"
+    server_version = "chaotang-api/0.1"
 
     # ---- 工具 ----
 
@@ -2695,12 +2695,12 @@ class GameHTTPServer(ThreadingHTTPServer):
 def serve(port: int = 8641, host: str = "127.0.0.1"):
     st = _ensure_store()
     if st.get("imported"):
-        print(f"[yzg2-api] 老档已导入存档层：{st.get('slot')} rev={st.get('rev')}")
+        print(f"[chaotang-api] 老档已导入存档层：{st.get('slot')} rev={st.get('rev')}")
     elif st.get("error"):
-        print(f"[yzg2-api] 存档层初始化警告：{st['error']}")
+        print(f"[chaotang-api] 存档层初始化警告：{st['error']}")
     srv = GameHTTPServer((host, port), ApiHandler)
     actual = srv.server_address[1]
-    print(f"[yzg2-api] {'MOCK' if MOCK_MODE else 'LIVE'} 模式 "
+    print(f"[chaotang-api] {'MOCK' if MOCK_MODE else 'LIVE'} 模式 "
           f"http://{host}:{actual}  (DELTA_MS={DELTA_MS})")
     try:
         srv.serve_forever()
@@ -2711,7 +2711,7 @@ def serve(port: int = 8641, host: str = "127.0.0.1"):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="yzg2_agent P7 HTTP 服务")
+    ap = argparse.ArgumentParser(description="朝堂 HTTP 服务")
     ap.add_argument("--port", type=int, default=8641)
     ap.add_argument("--host", default="127.0.0.1")
     args = ap.parse_args()

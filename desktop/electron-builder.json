@@ -1,6 +1,6 @@
 {
-  "appId": "local.yzg2.offline",
-  "productName": "Huangdi Growth Plan 2",
+  "appId": "local.chaotang.desktop",
+  "productName": "朝堂",
   "electronVersion": "33.2.1",
   "asar": true,
   "npmRebuild": false,
@@ -13,9 +13,9 @@
   "win": {
     "signAndEditExecutable": false,
     "target": ["portable"],
-    "artifactName": "Huangdi-Growth-Plan2-${version}-portable.exe"
+    "artifactName": "Chaotang-${version}-portable.exe"
   },
   "portable": {
-    "artifactName": "Huangdi-Growth-Plan2-${version}-portable.exe"
+    "artifactName": "Chaotang-${version}-portable.exe"
   }
 }

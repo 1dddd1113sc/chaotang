@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class PublicSmokeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls._tmp = tempfile.TemporaryDirectory(prefix="yzg2-public-smoke-")
+        cls._tmp = tempfile.TemporaryDirectory(prefix="chaotang-public-smoke-")
         runtime = Path(cls._tmp.name)
         cls._env = patch.dict(
             os.environ,

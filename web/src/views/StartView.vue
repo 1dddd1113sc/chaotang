@@ -1,10 +1,10 @@
 <template>
   <main class="start-screen" :style="{ '--start-bg': `url('${sceneUrl('court_overlook')}')` }">
     <div class="start-art" aria-hidden="true"></div>
-    <header class="start-top"><span class="edition">御览 · 王朝纪</span><span class="edition">皇帝养成</span></header>
+    <header class="start-top"><span class="edition">御览 · 王朝纪</span><span class="edition">Chaotang</span></header>
     <section class="start-content">
       <p class="eyebrow">一朝山河 · 万世兴衰</p>
-      <h1>皇帝<span>成长计划<span class="title-number">2</span></span></h1>
+      <h1>朝堂<span>Chaotang</span></h1>
       <p class="start-intro">执掌山河，亲历一世帝王。</p>
       <nav class="start-actions" aria-label="开始游戏">
         <button class="start-continue" :disabled="loading || !activeSave || !!error" @click="resume">
@@ -50,7 +50,7 @@ onMounted(load);onBeforeUnmount(()=>{disposed=true})
 .start-screen:before{content:'';position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,#100e0bf2 0%,#17130dd9 25%,#17130d50 52%,transparent 75%),linear-gradient(0deg,#100c09b3,transparent 22%)}
 .start-top{display:flex;justify-content:space-between;align-items:center;padding:30px 42px}.edition{font-size:12px;letter-spacing:.24em;color:#d1c1a4}
 .start-content{width:min(420px,43vw);margin:clamp(16px,4vh,55px) 0 70px clamp(36px,7vw,110px)}
-.eyebrow{font-size:13px;letter-spacing:.34em;color:var(--jin);margin:0 0 18px}h1{font-weight:500;font-size:clamp(48px,5vw,76px);line-height:1.26;letter-spacing:.12em;margin:0;color:#f0e2c4;text-shadow:0 4px 25px #0007}h1>span{display:block;font-size:.65em;letter-spacing:.15em}.title-number{font-size:1.13em;margin-left:8px;font-family:Georgia,serif;color:var(--jin)}
+.eyebrow{font-size:13px;letter-spacing:.34em;color:var(--jin);margin:0 0 18px}h1{font-weight:500;font-size:clamp(48px,5vw,76px);line-height:1.26;letter-spacing:.12em;margin:0;color:#f0e2c4;text-shadow:0 4px 25px #0007}h1>span{display:block;font-size:.65em;letter-spacing:.15em}
 .start-intro{color:#b9aa90;font-size:14px;letter-spacing:.1em;margin:20px 0 34px}.start-actions{display:grid;gap:10px;max-width:330px}
 .start-continue{display:grid;grid-template-columns:1fr auto;align-items:center;text-align:left;padding:17px 20px;color:#ffe9c1;background:linear-gradient(105deg,#a13c2e,#70251d);border:1px solid #c9a45c80;border-radius:3px;font:inherit;cursor:pointer;box-shadow:0 6px 22px #0003;transition:transform .18s,filter .18s}.start-continue>span{font-size:21px;letter-spacing:.15em}.start-continue small{grid-column:1/-1;font-size:12px;opacity:.8;margin-top:6px}.start-continue:hover:enabled{filter:brightness(1.15);transform:translateX(3px)}.start-continue:disabled{opacity:.5;cursor:default}
 .start-link{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:15px 4px 15px 18px;border:0;border-bottom:1px solid #c9a45c30;text-decoration:none;font:inherit;color:#e0d0ad;background:transparent;text-align:left;cursor:pointer;transition:background .18s,color .18s}.start-link>span{font-size:18px;letter-spacing:.12em}.start-link small{font-size:12px;color:#ac9c81}.start-link:hover{background:#b9914620;color:#ffdfa0}.guide-link>span{font-size:15px}.guide-link{border-bottom:0}

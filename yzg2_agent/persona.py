@@ -482,7 +482,7 @@ class Persona:
         尊称 = ov.get("尊称") or self.尊称
         口吻 = ov.get("口吻") or self.口吻
 
-        parts = [f"你扮演《皇帝养成》里的「{self.role_name}」。"]
+        parts = [f"你扮演朝堂中的「{self.role_name}」。"]
         parts.append(self.title_line(holder))
         bio = _bio(holder or {})
         if bio:

@@ -1,9 +1,9 @@
 {
-  "name": "yzg2-desktop",
+  "name": "chaotang-desktop",
   "private": true,
   "version": "0.1.0",
   "main": "main.js",
-  "description": "YZG2 AI Court desktop shell (Electron)",
+  "description": "Chaotang desktop shell (Electron)",
   "scripts": {
     "start": "electron .",
     "smoke": "electron . --smoke",

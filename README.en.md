@@ -1,6 +1,6 @@
 <div align="center">
 
-# YZG2 AI Court
+# Chaotang · 朝堂
 
 ### Five AI ministers. One imperial seal.
 
@@ -8,7 +8,7 @@
 
 <img src="docs/assets/ai-court-hero.png" alt="Five ministers await an audience in the imperial court, in an ink-wash panorama" width="100%" />
 
-[![CI](https://github.com/1dddd1113sc/yzg2-ai-court/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/1dddd1113sc/yzg2-ai-court/actions/workflows/ci.yml)
+[![CI](https://github.com/1dddd1113sc/chaotang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/1dddd1113sc/chaotang/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4af69.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3670A0.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
@@ -20,15 +20,15 @@
 >
 > The proposal is still on your desk. Whose advice are you about to approve?
 
-**YZG2 AI Court** is an open-source, multi-agent game engine for historical strategy simulations. Five AI ministers use tools to look up facts and draft proposals. You decide whether to approve them. The engine checks what has changed since they were written. **The new chancellor inherits the office, not the signature.**
+**Chaotang (朝堂)** is an open-source, multi-agent game engine for historical strategy simulations. Five AI ministers use tools to look up facts and draft proposals. You decide whether to approve them. The engine checks what has changed since they were written. **The new chancellor inherits the office, not the signature.**
 
 ## The succession test
 
 Run the [public test](tests/test_public_smoke.py) with Python. No API key, game data pack, or player save required.
 
 ~~~sh
-git clone https://github.com/1dddd1113sc/yzg2-ai-court.git
-cd yzg2-ai-court
+git clone https://github.com/1dddd1113sc/chaotang.git
+cd chaotang
 python -X utf8 -B -m unittest discover -s tests -p "test_*.py" -k chancellor -v
 ~~~
 

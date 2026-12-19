@@ -2,7 +2,7 @@
  *
  * 职责
  *   1. 启动 sidecar（yzg2_agent 本机核心）：
- *      - 发行包：resources/sidecar/yzg2-sidecar.exe
+ *      - 发行包：resources/sidecar/chaotang-sidecar.exe
  *      - 开发态：python -m yzg2_agent.sidecar
  *   2. 读握手行（stdout 首行 JSON）拿到 loopback 端口与一次性 token
  *   3. 创建窗口，preload 注入 {base, token} 给渲染进程
@@ -20,7 +20,7 @@ const fs = require('node:fs')
 const ROOT = app.isPackaged ? path.join(process.resourcesPath, 'game') : path.resolve(__dirname, '..')
 if (app.isPackaged) {
   // Resolve the per-user directory before any module initializes save paths.
-  app.setPath('userData', path.join(process.env.APPDATA || path.dirname(app.getPath('userData')), 'Huangdi Growth Plan 2'))
+  app.setPath('userData', path.join(process.env.APPDATA || path.dirname(app.getPath('userData')), 'Chaotang'))
 }
 const DATA = path.join(app.getPath('userData'), 'runtime')
 fs.mkdirSync(DATA, { recursive: true })
@@ -34,9 +34,9 @@ let mainWindow = null
 // ---------- sidecar 启动与握手 ----------
 
 function findSidecarCommand() {
-  // 发行包内：resources/sidecar/yzg2-sidecar.exe
+  // 发行包内：resources/sidecar/chaotang-sidecar.exe
   const packed = process.resourcesPath
-    ? path.join(process.resourcesPath, 'sidecar', 'yzg2-sidecar.exe')
+    ? path.join(process.resourcesPath, 'sidecar', 'chaotang-sidecar.exe')
     : ''
   if (packed && fs.existsSync(packed)) {
     return { cmd: packed, args: [], cwd: ROOT }

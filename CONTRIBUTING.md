@@ -1,6 +1,6 @@
 # Contributing
 
-感谢你愿意改进 YZG2 AI Court。
+感谢你愿意改进朝堂（Chaotang）。
 
 ## 提交前检查
 

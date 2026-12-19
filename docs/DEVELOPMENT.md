@@ -20,7 +20,7 @@ PowerShell 窗口一，在仓库根目录启动 Mock API，并将存档、御案
 
 ```powershell
 $env:YZG2_ROOT = (Get-Location).Path
-$devData = Join-Path $env:TEMP "yzg2-ai-court-dev"
+$devData = Join-Path $env:TEMP "chaotang-dev"
 $env:YZG2_SAVE_DIR = Join-Path $devData "saves"
 $env:YZG2_WRITE_ROOT = Join-Path $devData "runtime"
 $env:YZG2_MEM_DIR = Join-Path $devData "memory"
