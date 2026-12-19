@@ -25,7 +25,7 @@ def estimate_tokens(text):
 def verify():
     """用几个已知样例校验"""
     samples = [
-        ("皇帝成长计划2里的丞相李善长", None),
+        ("朝堂里的丞相李善长", None),
         ("Hello world, this is a test.", None),
         (json.dumps({"name": "张三", "age": 36, "guanzhi": 13}, ensure_ascii=False), None),
     ]
