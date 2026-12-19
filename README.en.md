@@ -25,6 +25,8 @@
 
 This is the [`v0.1.0-pre.1` public technical preview](https://github.com/1dddd1113sc/chaotang/releases/tag/v0.1.0-pre.1): reproducible engine source, architecture notes, and verification examples without restricted reference data or original game assets.
 
+> **Keywords**: AI-native games · multi-agent simulation · agent game engine · historical strategy · LLM games · human-in-the-loop · verifiable agents · local-first · open-source game engine
+
 ## The succession test
 
 Run the [public test](tests/test_public_smoke.py) with Python. No API key, game data pack, or player save required.
