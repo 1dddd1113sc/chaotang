@@ -1,13 +1,13 @@
 <template>
   <div class="scene-page" :style="{ '--bg': `url('${sceneUrl('library')}')` }">
     <header class="topbar">
-      <router-link to="/palace" class="back">‹ 回紫禁城</router-link>
+      <router-link to="/palace?hall=xidian" class="back">‹ 回西殿</router-link>
       <span class="title">太医院 · 医药</span>
       <EmperorStats />
       <MemorialDesk />
     </header>
     <div class="body">
-      <p class="tip">太医院场合 —— 出诊治病、征召御医、炼丹炉火。出诊经朱批准奏后写入本档；征召会真实增补一名御医。二者均推进一个时辰，炼丹仅立御批指引。</p>
+      <p class="tip">出诊救治病患，征召增补御医，开炉调养圣躬。每次获准均耗一时辰。</p>
       <div v-if="notice" class="notice" :class="{ rejected: noticeKind === 'reject' }" role="status" aria-live="polite">
         <span>{{ notice }}</span>
         <button type="button" class="notice-x" aria-label="关闭提示" @click="notice=''">×</button>
@@ -18,15 +18,24 @@
       </div>
       <div class="panel">
         <div class="panel-head">出诊 · 治病
-          <span class="status-chip">{{ patients.length ? patients.length + ' 人抱恙' : '目下平安' }}</span>
+          <span class="status-chip">{{ taiyiCount == null ? '名册待核' : patients.length ? patients.length + ' 人抱恙' : '目下平安' }}</span>
         </div>
-        <p class="row"><span>治愈率按医术等级与病级查表（病级 4 最高 60%）；24 回合过期。臣工染恙、宫中疫病皆可遣医</span></p>
+        <p class="row">可出诊 {{ available.length }} 人。按病级与医术查表预估，正式月结判定疗效。</p>
+        <p v-for="t in taiyis" :key="t.id" class="row">{{ t.name }} · 医术 {{ t.yishuLv }} 级 · {{ t.unavailable || '可出诊' }}</p>
+        <p v-for="p in patients.filter(p => p.reason)" :key="'p'+p.id" class="row">{{ p.name }} · {{ p.disease }} · {{ p.reason }}</p>
         <div class="btns">
-          <button class="abtn" :disabled="!patients.length || !taiyis.length"
-                  :title="!patients.length ? '目下无人在病中' : (!taiyis.length ? '太医院无人在值' : '')"
-                  @click="chuzhenOpen=true">{{ patients.length && taiyis.length ? '遣医出诊' : '暂无可派' }}</button>
+          <button class="abtn" :disabled="!patient || !doctor"
+                  @click="chuzhenOpen=true">{{ patient && doctor ? '遣医出诊' : '暂无可派' }}</button>
         </div>
       </div>
+      <section v-if="visits.length" class="panel" aria-label="出诊记录">
+        <div class="panel-head">出诊记录 · 结案后留存 24 回合</div>
+        <article v-for="v in visits" :key="v.id" class="visit">
+          <strong>{{ v.patient }} · {{ v.doctor }}出诊 · 派出时预计治愈率 {{ v.rate }}%</strong>
+          <p v-if="!v.result">{{ v.disease }}（病 {{ v.severity }} 级） · 已派出，待月结判定</p>
+          <p v-else>月结实况 · {{ v.result.before }} → {{ v.result.after }} · {{ v.result.status }}<span v-if="v.result.exp"> · 医道经验 +{{ v.result.exp }}</span></p>
+        </article>
+      </section>
       <div class="panel">
         <div class="panel-head">征召御医 <span class="row inline-count">现有 {{ taiyiCount==null?'…':taiyiCount }}/10</span></div>
         <p class="row"><span v-if="taiyiCount!=null && taiyiCount>=10">太医院已满十人，须待缺员再行征召。</span>
@@ -36,10 +45,10 @@
                   @click="zhaomuOpen=true">{{ taiyiCount!=null && taiyiCount>=10 ? '已满员' : '征召御医' }}</button>
         </div>
       </div>
-      <div class="panel">
-        <div class="panel-head">炼丹 · 炉火 <span class="status-chip guide">御批指引</span></div>
-        <p class="row"><span>青炉房炼制丹药；中毒(lv999)无解，慎服</span></p>
-        <div class="btns"><button class="abtn" @click="lianyaoOpen=true">开炉炼丹</button></div>
+      <div ref="alchemyPanel" class="panel">
+        <div class="panel-head">炼丹 · 炉火 <span class="status-chip">每月一炉</span></div>
+        <p class="row"><span>调养丹可恢复健康，按品级从国库支银。{{ recipes[0]?.reason }}</span></p>
+        <div class="btns"><button class="abtn" :disabled="!recipes.length || !!recipes[0].reason" @click="lianyaoOpen=true">开炉炼丹</button></div>
       </div>
 
       <DirectAction v-model="chuzhenOpen" title="太医院 · 出诊" :build-intent="buildChuzhen"
@@ -47,20 +56,24 @@
         <div class="da-row"><span class="da-k">病人</span>
           <span class="picklist">
             <button v-for="p in patients" :key="p.id" class="pick"
-                    :class="{on: patientId===p.id}" @click="patientId=p.id">
-              {{ p.name }}<template v-if="p.blv"> · 病{{ p.blv }}级</template>
+                    :disabled="!!p.reason" :aria-pressed="patientId===p.id" :class="{on: patientId===p.id}" @click="patientId=p.id">
+              {{ p.name }} · {{ p.disease }} · {{ p.reason || '病 ' + p.bingLv + ' 级' }}
             </button>
             <span v-if="!patients.length" class="note">目下无人在病中</span>
           </span></div>
         <div class="da-row"><span class="da-k">御医</span>
           <span class="picklist">
             <button v-for="t in taiyis" :key="t.id" class="pick"
-                    :class="{on: taiyiId===t.id}" @click="taiyiId=t.id">
-              {{ t.name }} · 医术{{ t.lv }}级
+                    :disabled="!!t.unavailable" :aria-pressed="taiyiId===t.id" :class="{on: taiyiId===t.id}" @click="taiyiId=t.id">
+              {{ t.name }} · 医术 {{ t.yishuLv }} 级 · {{ t.unavailable || '预计 ' + rate(t) }}
             </button>
             <span v-if="!taiyis.length" class="note">太医院无人在值</span>
           </span></div>
-        <p class="note">治愈率查原版表：医术等级 × 病级（病级4 最高 60%）；24 回合过期。</p>
+        <div v-if="patient && doctor" class="forecast" role="status">
+          <strong>{{ doctor.name }}诊治{{ patient.name }} · 预计治愈率 {{ rate(doctor) }}</strong>
+          <p>医术属性 {{ doctor.yishu ?? '未载' }}，医道经验 {{ doctor.exp ?? 0 }}（{{ doctor.expLv }} 级）。两者取高，最高 6 级。</p>
+          <p>按医术 {{ doctor.yishuLv }} 级与{{ patient.disease }}病级 {{ patient.bingLv }} 查表。御批后出诊，疗效待月结判定。</p>
+        </div>
       </DirectAction>
       <DirectAction v-model="zhaomuOpen" title="太医院 · 征召御医" :build-intent="buildZhaomu"
                     @settled="onSettled">
@@ -71,16 +84,18 @@
                     @settled="onSettled">
         <div class="da-row"><span class="da-k">品级</span>
           <span class="picklist">
-            <button v-for="l in [1,2,3,4,5]" :key="l" class="pick" :class="{on:danLv===l}" @click="danLv=l">lv{{l}}</button>
+            <button v-for="l in recipes" :key="l.level" class="pick" :disabled="!!l.reason"
+                    :class="{on:danLv===l.level}" @click="danLv=l.level">{{l.level}} 品 · {{l.fee}} 两 · {{l.reason || '健康 +'+l.gain}}</button>
           </span></div>
-        <p class="note">丹药有风险；中毒(zhongdu>0)无清毒手段。当前朱批生成青炉房办理指引，不自动炼制或推进时辰。</p>
+        <p class="note">准奏后立即炼服，耗一时辰。健康上限 100，调养丹不能解毒。</p>
       </DirectAction>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, watch } from 'vue'
+import { computed, ref, watch, onMounted } from 'vue'
+import { useRoute } from 'vue-router'
 import MemorialDesk from '../components/MemorialDesk.vue'
 import EmperorStats from '../components/EmperorStats.vue'
 import DirectAction from '../components/DirectAction.vue'
@@ -88,14 +103,24 @@ import { getJSON, sceneUrl } from '../api'
 import { useGameSession } from '../game-session'
 
 const game = useGameSession()
+const route = useRoute()
+const alchemyPanel = ref(null)
+onMounted(() => {
+  if (route.query.panel === 'alchemy') alchemyPanel.value?.scrollIntoView({block:'center'})
+})
 const chuzhenOpen = ref(false), zhaomuOpen = ref(false), lianyaoOpen = ref(false)
 const patientId = ref(null), taiyiId = ref(null), danLv = ref(1), taiyiCount = ref(null)
 const notice = ref(''), noticeKind = ref('approve'), loadError = ref('')
 // 病人表 / 太医表：原版 showChuZhenUI 直接列 getIllList() 让人点选，从不需要手填 id。
 const patients = ref([])
-const taiyis = ref([])
+const taiyis = ref([]), recipes = ref([])
+const visits = ref([])
+const available = computed(() => taiyis.value.filter(t => !t.unavailable))
+const doctor = computed(() => available.value.find(t => t.id === taiyiId.value))
+const patient = computed(() => patients.value.find(p => !p.reason && p.id === patientId.value))
+const rate = t => patient.value && t.rates ? t.rates[patient.value.bingLv - 1] + '%' : '待核'
 let refreshSeq = 0
-const buildChuzhen = () => (patientId.value && taiyiId.value)
+const buildChuzhen = () => (patient.value && doctor.value)
   ? { action:'chuzhen', agent:'taijian', target_role:patientId.value, taiyi:taiyiId.value,
       rationale:'遣御医出诊' }
   : null
@@ -109,20 +134,20 @@ async function refresh(){
     const j = await getJSON('/api/state/ill')
     if (seq !== refreshSeq) return
     if (j?.ok === false || j?.error) throw new Error(j.reason || j.error || '太医院名册读取失败')
+    recipes.value = j.alchemy || []
+    if (recipes.value[danLv.value-1]?.reason) danLv.value = 1
     const rows = (j && j.roles) || []
     // 病人：`shengbing` 是 int（>0 即患病），病级在 `bingLv`
-    patients.value = rows
-      .filter(r => typeof r.shengbing === 'number' && r.shengbing > 0)
-      .map(r => ({ id: r.id, name: r.name, blv: r.bingLv || 0 }))
+    patients.value = rows.filter(r => r.shengbing > 0)
+    visits.value = j.visits || []
     // 御医：ROLE_TYPE.TAI_YI = **5**（不是 9，9 是内廷）；等级由 exp 反查（后端已算 yishuLv）
-    taiyis.value = rows
-      .filter(r => r.type === 5)
-      .map(r => ({ id: r.id, name: r.name, lv: r.yishuLv ?? 0 }))
-    if (!patients.value.find(p => p.id === patientId.value)) patientId.value = patients.value[0]?.id ?? null
-    if (!taiyis.value.find(t => t.id === taiyiId.value)) taiyiId.value = taiyis.value[0]?.id ?? null
+    taiyis.value = rows.filter(r => r.type === 5)
+    if (!patient.value) patientId.value = patients.value.find(p => !p.reason)?.id ?? null
+    if (!doctor.value) taiyiId.value = available.value[0]?.id ?? null
     taiyiCount.value = taiyis.value.length
   } catch (e) {
     if (seq !== refreshSeq) return
+    resetClinic()
     loadError.value = '太医院名册暂未送达：' + (e?.message || '读取失败')
   }
 }
@@ -140,7 +165,6 @@ function describeSettlement(applied) {
   if (settlement?.['晕倒台词']) parts.push(`晕倒：${settlement['晕倒台词']}`)
   if (settlement?.['时辰']) parts.push(`时辰：${settlement['时辰']}`)
   if (settlement?.['跨天']) parts.push(settlement['跨天'])
-  else if (applied?.action === 'lianyao') parts.push('御批指引不自动推进时辰')
   return parts.join(' · ')
 }
 
@@ -156,11 +180,20 @@ async function onSettled(ev) {
   await refresh()
 }
 
-watch(() => [game.active, game.activeSave?.rev], refresh, { immediate: true })
+function resetClinic() {
+  patients.value = taiyis.value = visits.value = recipes.value = []
+  patientId.value = taiyiId.value = taiyiCount.value = null
+  chuzhenOpen.value = false
+  notice.value = ''
+}
+watch(() => [game.active, game.activeSave?.rev], ([slot], old) => {
+  if (old && slot !== old[0]) resetClinic()
+  refresh()
+}, { immediate: true })
 </script>
 
 <style scoped>
-.scene-page { height: 100vh; display: flex; flex-direction: column;
+.scene-page { height: 100%; min-height: 0; display: flex; flex-direction: column;
   color: var(--ink); font-family: var(--font-song, "STSong", serif); }
 
 .topbar { display: flex; align-items: center; gap: 1rem; padding: .5rem 1.2rem; }
@@ -201,5 +234,10 @@ watch(() => [game.active, game.activeSave?.rev], refresh, { immediate: true })
   color: var(--jin-dim); background: transparent; border: 1px solid rgba(201,164,92,.35); border-radius: 10px; }
 .pick:hover { color: var(--jin); border-color: var(--jin); }
 .pick.on { color: #14100c; background: var(--jin); border-color: var(--jin); }
+.visit,.forecast { padding:.7rem; margin-top:.6rem; color:#f3e6c8; background:#221a15; border-left:3px solid var(--jin); font-size:14px; line-height:1.65; overflow-wrap:anywhere; }
+.visit p,.forecast p { margin:.2rem 0; }
+.abtn,.pick { min-height:44px; }
+.pick:disabled { color:#c9b99c; border-style:dashed; cursor:default; }
+.pick:focus-visible,.abtn:focus-visible { outline:2px solid var(--jin); outline-offset:2px; }
 .note { color: var(--ink-dim); font-size: .75rem; margin-top: .6rem; }
 </style>

@@ -156,8 +156,12 @@ def selection_impression(state, role):
                            record.get("batch"), record.get("round")], ensure_ascii=False)
     index = int.from_bytes(hashlib.sha256(identity.encode("utf-8")).digest()[:8], "big")
     # 原版 type 2 为性情，1 为魅力，0 为通用。46 可带多组属性比较，须全部满足。
-    rules = sorted(rolegen.table("cd_xuanxiu__xuanxiu"),
-                   key=lambda row: row["type"], reverse=True)
+    try:
+        rows = rolegen.table("cd_xuanxiu__xuanxiu")
+    except FileNotFoundError:
+        # 无选秀数据包时仍可读本人资质，不虚构候见印象。
+        return {}
+    rules = sorted(rows, key=lambda row: row["type"], reverse=True)
     for rule in rules:
         if not all(row[0] == 46 and row[1] == -1 and _attr_cmp_chain(role, row[2:])
                    for row in rule["factor"]):
@@ -173,6 +177,41 @@ def selection_impression(state, role):
             impression["batch"] = record["batch"]
         return impression
     return {}
+
+
+def selection_story(state, role):
+    """同一人同一届的殿选记事固定，宫籍或问话变动不重抽。"""
+    if not candidate_status(state, role):
+        return None
+    import rolegen
+    from plotevent import _attr_cmp_chain
+    from royal_story import rng_for
+    saved = selection_record(state, role)
+    if saved.get('story'):
+        return saved['story']
+    rng = rng_for(role['id'], role['name'], role.get('icon'), saved.get('batch'), 'selection')
+    rules = [r for r in rolegen.table('cd_xuanxiu__xuanxiu') if r['juqing'] and all(
+        row[:2] == [46, -1] and _attr_cmp_chain(role, row[2:]) for row in r['factor'])]
+    stories = {r['id']: r['content'] for r in rolegen.table('cd_xuanxiu__jishi')}
+    entries = []
+    for kind in sorted({r['type'] for r in rules}):
+        rule = rng.choice([r for r in rules if r['type'] == kind])
+        key = rng.choice(rule['juqing'])
+        text = _item_names(stories[key], rng).replace('{0}', role['name'])
+        if role['name'] not in text:
+            text = role['name'] + ' · ' + text
+        entries.append({'rule': rule['id'], 'id': key, 'text': text})
+    return {'entries': entries, 'batch': saved.get('batch')}
+
+
+def _item_names(text, rng):
+    import rolegen
+    def choose(match):
+        return rng.choice(rolegen.table('cd_fenlei__fenlei' + match[1]))['desc']
+    return re.sub(r'\$【(\d+)】\$', choose, text)
+
+
+STORY_CHOICES = {'praise': ('嘉勉', 'chongai', '宠爱'), 'study': ('勉学', 'jingyan', '经验')}
 
 
 def companionship_reason(role):
@@ -325,19 +364,31 @@ def _saved_number(value):
     return int(number) if number.is_integer() else number
 
 
-def _progress_teaching(child, by_id, calendar, step):
+def teacher_issue(teacher):
+    """名册、史官、入学礼和月结共用同一师职判断。旧档可能仅存师承。"""
+    if (not is_present(teacher) or not isinstance(teacher.get('name'), str)
+            or type(teacher.get('type')) is not int or teacher['type'] != 1
+            or _saved_number(teacher.get('shouming')) is None
+            or _saved_number(teacher.get('state')) not in (0, 140)):
+        return '已不在可授业名籍中'
+    if 'guanzhi' in teacher and _saved_number(teacher['guanzhi']) not in (14, 15):
+        return '已离任，请另择师傅'
+    return ''
+
+
+def _progress_teaching(state, child, by_id, calendar, step):
     """HuangZiCreater.huangZiUpdate 的基础培养及已有派系记录。"""
+    # 此处已通过同月结算保护。新月停课或未触发技能时不能沿用上月结果。
+    child.pop('royal_skills', None)
     if child.get('type') not in (3, 7, 50) or _saved_number(child.get('state')) not in (0, 140):
         return
     teacher_id = _saved_number(child.get('taifuId'))
     if type(teacher_id) is not int or teacher_id < 0:
         return
     teacher = by_id.get(teacher_id)
-    if (not is_present(teacher) or not isinstance(teacher.get('name'), str)
-            or type(teacher.get('type')) is not int or teacher['type'] != 1
-            or _saved_number(teacher.get('shouming')) is None
-            or _saved_number(teacher.get('state')) not in (0, 140)):
-        step.note(f"授业待核 · {child['name']}的老师已不在可授业名籍中")
+    issue = teacher_issue(teacher)
+    if issue:
+        step.note(f"授业待核 · {child['name']}的老师{issue}")
         return
     cultivation = _saved_number(child.get('peiyang'))
     if cultivation is None or cultivation < 0:
@@ -362,7 +413,9 @@ def _progress_teaching(child, by_id, calendar, step):
                            teacher.get('id'), teacher.get('name'), teacher.get('icon')],
                           ensure_ascii=False, separators=(',', ':'))
     draw = int.from_bytes(hashlib.sha256(identity.encode('utf-8')).digest()[:8], 'big')
-    gain = 1 + draw % choices
+    import royal_story
+    bonus = royal_story.teaching_skills(state, child, teacher, by_id, calendar, step)
+    gain = max(-cultivation, 1 + draw % choices + bonus)
     child['peiyang'] = cultivation + gain
     step.field(f"{child['name']}·培养", cultivation, child['peiyang'])
     step.note(f"授业进益 · {child['name']}随{teacher['name']}习业，培养 +{gain}")
@@ -370,6 +423,7 @@ def _progress_teaching(child, by_id, calendar, step):
 
 def progress_month(state, step):
     """SceneEventManager.roleAgeAdd 与皇嗣基础授业；同朝同年月仅结算一次。"""
+    import royal_story
     uim = state['UserInfoManager']
     year, month = _saved_number(uim.get('year')), _saved_number(uim.get('month'))
     if type(year) is not int or year < 0 or type(month) is not int or not 0 <= month < 12:
@@ -387,7 +441,7 @@ def progress_month(state, step):
             by_id[row['id']] = row if row['id'] not in by_id else None
     birthdays, child_birthdays, new_year_ages, returned = [], [], [], []
     children = (3, 7, 90, 150, 50, 51, 52, 53)
-    for row in roles:
+    for row in list(roles):
         if (not is_present(row) or not isinstance(row['name'], str)
                 or row.get('type') not in (2, 4, 10, *children)
                 or _saved_number(row.get('state')) in (1, 7, 11, 413)):
@@ -414,10 +468,14 @@ def progress_month(state, step):
             else:
                 new_year_ages.append(f"{row['name']}增至{row['age']}岁")
         if is_child:
-            _progress_teaching(row, by_id, calendar, step)
+            if birthday or year_start:
+                royal_story.birthday(state, row, step)
+            _progress_teaching(state, row, by_id, calendar, step)
             continue
         if not in_palace(row):
             continue
+        if row['type'] in CONSORT_TYPES and by_id.get(row.get('id')) is row:
+            royal_story.pregnancy(state, row, calendar, step)
         # 旧档没有入宫时长时，保留原来的缺省值。
         if candidate_status(state, row) != 'pending' and type(row.get('enter_hougong_duration')) is int:
             row['enter_hougong_duration'] += 1
@@ -499,10 +557,19 @@ def validate_selection(intent, state):
         return False, '候选人姓名已经变更，请重新传取名册'
     if intent.get('_candidate', identity) != identity:
         return False, '候选人或名籍已经变更，请重新传取名册'
+    choice = intent.get('response')
+    if choice is not None:
+        if not isinstance(choice, str) or choice not in STORY_CHOICES or op == 'dismiss':
+            return False, '请核对殿选记事批语'
+        story = selection_story(state, role)
+        if story.get('reply') or intent.get('entries') != [r['id'] for r in story['entries']]:
+            return False, '该份记事已批或已变，请重新传见'
     intent['_candidate'] = identity
     intent['target_name'] = role['name']
     intent["target_role"] = target
     intent["御批指引"] = f"{DECISIONS[op]}：{role['name']}"
+    if choice:
+        intent["御批指引"] += ' · ' + STORY_CHOICES[choice][0]
     return True, {"index": index, "op": op}
 
 
@@ -513,6 +580,13 @@ def apply_selection(intent, state, info):
     impression = selection_impression(state, role)
     if impression:
         previous["impression"] = impression
+    story = dict(selection_story(state, role))
+    response = intent.get('response')
+    if response:
+        reply, field, label = STORY_CHOICES[response]
+        role[field] = (_saved_number(role.get(field)) or 0) + 1
+        story.update(reply=reply, reward=label + ' +1')
+    previous['story'] = story
     assigned_palace = (None, None)
     if op == "admit":
         assigned_palace = balanced_palace_for_consort(state)
@@ -539,5 +613,7 @@ def apply_selection(intent, state, info):
     if op == "admit" and assigned_palace[1]:
         settlement.update({"去向": f"后宫·{assigned_palace[1]}",
                            "移居宫室": assigned_palace[1]})
+    if response:
+        settlement['殿选记事'] = story['reply'] + ' · ' + story['reward']
     intent["结算"] = settlement
     return info

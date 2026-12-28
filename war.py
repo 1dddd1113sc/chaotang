@@ -127,6 +127,30 @@ def find_city(deep, cid):
     return None
 
 
+def record_campaign(deep, intent, army, city, result):
+    """御批事务中记战前、战后实数。时间取出发时刻，月结失败随动作一同回滚。"""
+    import mapview
+    import timesys
+    order, receipt = intent["_order"], intent["结算"]
+    uim = deep.get("UserInfoManager") or {}
+    before, stationed = int(order["troops"] or 0), int(order["garrison"] or 0)
+    receipt.setdefault("我军", f"{before:,} → {army['jundui']:,}")
+    receipt.setdefault("守军", f"{stationed:,} → {city['jundui']:,}")
+    # 兼容仅有最近战报的旧读者。历史只留核对兵额所需的事实，不嵌套月报或御案。
+    deep["campaignReport"] = dict(receipt)
+    history = deep.get("campaignHistory")
+    if not isinstance(history, list):
+        history = deep["campaignHistory"] = []
+    history.append({
+        "行动": intent["action"], "结果": result, "交锋": receipt.get("交锋"),
+        "回合": uim.get("huihe", 0), "时辰": timesys.phase(uim),
+        "军团号": army["id"], "军团": order["army"], "城号": city["id"], "城池": city.get("name"),
+        "我军": [before, army["jundui"]], "驻军": [stationed, city["jundui"]],
+        "归属": [order["country"], city.get("guishu")], "备注": receipt.get("备注"),
+        "可战": mapview.army_brief(army)["可战"], "上限": army.get("maxjundui"),
+    })
+
+
 def settle(deep, army, city, outcome, my_country=1):
     """按原版战后结算落档。返回结算明细；就地修改 `army` / `city`。
 

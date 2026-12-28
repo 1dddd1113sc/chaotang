@@ -17,7 +17,7 @@ P0~P4 只支持 agents.AGENTS 里手写的 5 个阁臣（丞相/兵部/史官/�
 ----
     from yzg2_agent.persona import resolve
     p = resolve("role:32")        # 按存档 id
-    p = resolve("name:潘君兰")     # 按姓名（先精确后包含，取首个）
+    p = resolve("name:潘君兰")     # 按姓名（先精确后包含，须唯一）
     p = resolve(5)                # 纯数字 = role id
     print(p.system_persona(holder))
 
@@ -237,6 +237,11 @@ def office_name(职类: int | None, 官职: int | None) -> tuple[str, str]:
     tbl = (_offices_index().get("offices") or {}).get(str(职类)) or {}
     row = tbl.get(str(官职))
     if not isinstance(row, dict):
+        # 公开版没有职官索引时，五席中有实职的角色仍可从内置配置核实。
+        import agents
+        for key, spec in agents.AGENTS.items():
+            if agents.office_of(key) == 官职 and agents.role_type_of(key) == 职类:
+                return spec.get("名号") or "", ""
         return "", ""
     return row.get("name") or "", row.get("jiashi") or ""
 
@@ -424,10 +429,7 @@ class Persona:
 
     def find_holder(self, deep: dict) -> dict | None:
         """在深度状态里找本人。查无此人（亡故/离场）→ None。"""
-        for r in _all_role_rows(deep):
-            if isinstance(r, dict) and _same_role_id(r.get("id"), self.role_id):
-                return r if _can_receive_audience(r) else None
-        return None
+        return _by_id(_rows(deep), self.role_id)
 
     def sync(self, holder: dict | None) -> None:
         """每轮按同一真人刷新姓名、职类与称谓，保留稳定的人物 ID。"""
@@ -584,21 +586,21 @@ def _rows(deep: dict) -> list:
 
 
 def _by_id(dm: list, rid: int) -> dict | None:
-    for r in dm:
-        if isinstance(r, dict) and _same_role_id(r.get("id"), rid):
-            return r
-    return None
+    matches = [r for r in dm if isinstance(r, dict) and _same_role_id(r.get("id"), rid)]
+    return matches[0] if len(matches) == 1 else None
+
+
+class AmbiguousPerson(SystemExit):
+    """继续兼容 resolve 的查人失败约定，界面可单独提示重名。"""
 
 
 def _by_name(dm: list, name: str) -> dict | None:
-    """先精确，后包含，取首个（同名取第一，与 holder_of 口径一致）。"""
-    for r in dm:
-        if _name(r.get("name")) == name:
-            return r
-    for r in dm:
-        if name and name in _name(r.get("name")):
-            return r
-    return None
+    matches = [r for r in dm if _name(r.get("name")) == name]
+    if not matches:
+        matches = [r for r in dm if name and name in _name(r.get("name"))]
+    if len(matches) > 1:
+        raise AmbiguousPerson("姓名匹配多人，请从名册核对身份和编号后召见。")
+    return matches[0] if matches else None
 
 
 def resolve(ref, deep: dict | None = None) -> Persona:
@@ -607,7 +609,7 @@ def resolve(ref, deep: dict | None = None) -> Persona:
     ref 支持：
       - int 或 "123"      → dataMap id
       - "role:123"        → dataMap id
-      - "name:李善长"     → 姓名（先精确后包含，取首个）
+      - "name:李善长"     → 姓名（先精确后包含，须唯一）
     找不到抛 SystemExit —— 与 agents.load_agent 行为一致（test D11）。
     """
     rid, name_q = None, None
@@ -641,6 +643,8 @@ def resolve(ref, deep: dict | None = None) -> Persona:
     role_name = _name(row.get("name"))
     if row_id is None or not role_name:
         raise SystemExit("人物 ID 或姓名异常，不敢杜撰身份。")
+    if rid is None and _by_id(dm, row_id) is None:
+        raise AmbiguousPerson("人物编号重复，请核对当前名册。")
     职类 = row.get("type")
     t = template_of(职类, row.get("from"))
     return Persona(

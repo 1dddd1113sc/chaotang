@@ -132,7 +132,7 @@ if (typeof document !== 'undefined') {
 const SCENE_KEYS = new Set([
   'arena', 'battlefield', 'city', 'city_gate', 'countryside', 'court', 'chuxiu',
   'changlegong', 'court_overlook', 'drillyard', 'examhall', 'ferry', 'garden',
-  'garden_snow', 'hunting', 'lantern', 'library', 'liuchunju', 'pagoda', 'prison',
+  'garden_snow', 'hunting', 'lantern', 'library', 'liuchunju', 'pagoda', 'prison', 'fishing',
   'study', 'study_night', 'summerpalace', 'temple', 'throne_room', 'zhaohuizhu',
 ])
 
@@ -298,16 +298,46 @@ async function assertStreamResponse(response) {
   if (!response.body) throw new Error('服务没有返回数据流')
 }
 
+export function chatModeLabel(mode) {
+  if (mode === 'rule') return '离线奏对'
+  if (mode === 'gateway' || mode === 'direct') return '在线奏对'
+  if (mode === 'mock') return '模拟奏对'
+  return ''
+}
+
 export async function* chatStream(body, options = {}) {
   const signal = requestSignal(options)
-  const response = await fetch(apiBase() + '/api/chat', {
+  const url = apiBase() + '/api/chat'
+  const response = await fetch(url, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
     body: JSON.stringify(body),
     signal,
   })
   await assertStreamResponse(response)
-  yield* _sseFrames(response, signal)
+  let requestId = ''
+  const cancel = () => {
+    if (!requestId) return
+    const id = requestId
+    requestId = ''
+    // 停止读取不会立即唤醒等待上游的线程，另发一次带鉴权的单轮中止请求。
+    void fetch(url + '/cancel', {
+      method: 'POST', keepalive: true,
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ request_id: id }),
+    }).catch(() => { /* 断网时由服务端的流断开检测收尾 */ })
+  }
+  signal?.addEventListener('abort', cancel, { once: true })
+  try {
+    for await (const event of _sseFrames(response, signal)) {
+      if (event.type === 'start') requestId = event.request_id || ''
+      if (['done', 'refused', 'error'].includes(event.type)) requestId = ''
+      yield event
+    }
+  } finally {
+    signal?.removeEventListener('abort', cancel)
+    cancel()
+  }
 }
 
 export async function* eventStream(signal) {
@@ -362,9 +392,11 @@ function startEventBus() {
 }
 /** 剧情触发 / 场景个体（plotevent 引擎） */
 export async function sceneEnter(scene) { return postJSON('/api/scene/enter', { scene }) }
-export async function encounterOpen(lurenId) { return postJSON('/api/scene/encounter/open', { luren_id: lurenId }) }
+export async function encounterOpen(lurenId, roleId, story = false) { return postJSON('/api/scene/encounter/open', { luren_id: lurenId, role_id: roleId, story }) }
 export async function encounterNarrate(lurenId, nodeId) { return postJSON('/api/scene/encounter/narrate', { luren_id: lurenId, node_id: nodeId ?? null }) }
-export async function encounterChoose(lurenId, nodeId, btnIndex) { return postJSON('/api/scene/encounter/choose', { luren_id: lurenId, node_id: nodeId, btn_index: btnIndex }) }
+export async function encounterChoose(lurenId, nodeId, btnIndex, selection) {
+  return postJSON('/api/scene/encounter/choose', { luren_id: lurenId, node_id: nodeId, btn_index: btnIndex, selection })
+}
 export async function scenePress(scene, btnId) { return postJSON('/api/scene/press', { scene, btn_id: btnId }) }
 /** 召对只凭服务端成功回执结算；始终使用票据绑定的人物与存档。 */
 export async function stageSettle(audience, options = {}) {

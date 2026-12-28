@@ -8,9 +8,7 @@
     </header>
     <div class="body">
       <p class="tip">
-        原版 <code>EventLockMap.jiangHuChuanWen</code>：百晓生按月播报。
-        只有 <code>cd_bangPai.reason</code> 里 <code>even=1</code> 的事由才成传闻
-        （逛街、路过、买药等九类从不入传闻）。
+        百晓生按月播报江湖消息。传闻尚待查证，点选有名册凭据的人物可查看近况。
       </p>
       <p v-if="loadError" class="load-error" role="alert">
         {{ loadError }}
@@ -23,9 +21,15 @@
           <span class="ph-sub">{{ rumors.length }} 条</span>
         </div>
         <div class="rumors">
-          <p v-for="(t, i) in rumors" :key="i" class="rumor">
-            <span class="r-idx">{{ i + 1 }}</span>{{ t }}
-          </p>
+          <article v-for="(entry, i) in rumors" :key="entry.index" class="rumor">
+            <span class="r-idx">{{ i + 1 }}</span>{{ entry.text }}
+            <div v-if="!entry.people?.length" class="note">未记人物编号，无法核实身份。</div>
+            <template v-for="p in entry.people" :key="p.id">
+              <button v-if="verified(p)" type="button" class="person" :disabled="loading || !!loadError"
+                      @click="inspect(p, i, $event)">查看{{ p.name }} · {{ p.id }}</button>
+              <div v-else class="note">{{ p.name }} · {{ p.status || '身份待核' }}　最后近况：{{ p.last || entry.text }}</div>
+            </template>
+          </article>
         </div>
         <p v-if="loading" class="note" role="status">正在听取江湖风闻…</p>
         <p v-else-if="!loadError && !rumors.length" class="note">江湖上暂时风平浪静。</p>
@@ -39,21 +43,41 @@
         <p v-if="sample" class="rumor sample"><span class="r-idx">拟</span>{{ sample }}</p>
         <p v-else-if="!loading && !loadError" class="note">暂无可拟的传闻。</p>
         <p class="note">
-          此处仅为预览，不写档；真正落档由月度结算
-          <code>step_wulinrumor</code> 在过月时执行。
+          预览不入册。过月后，百晓生才会记下当月传闻。
         </p>
       </div>
     </div>
+    <GameDialog :model-value="!!detail" title="江湖人物" @update:model-value="detail=null">
+      <template v-if="detail">
+        <strong>{{ detail.name }} · 名册第 {{ detail.id }} 号</strong>
+        <p v-for="field in ['门派','职务','称号','武林等级','名望','入朝态度']" :key="field">
+          {{ field }}　{{ detail.profile[field] ?? '未载' }}
+        </p>
+      </template>
+      <template #footer><button class="ui-btn" @click="detail=null">返回第 {{ origin }} 条传闻</button></template>
+    </GameDialog>
   </div>
 </template>
 
 <script setup>
-import { ref, onBeforeUnmount, onMounted } from 'vue'
+import { ref, onBeforeUnmount, watch } from 'vue'
+import GameDialog from '../components/GameDialog.vue'
+import { useGameSession } from '../game-session'
 import MemorialDesk from '../components/MemorialDesk.vue'
 import EmperorStats from '../components/EmperorStats.vue'
 import { getJSON, sceneUrl } from '../api'
 
 const rumors = ref([])
+const game = useGameSession()
+const detail = ref(null), origin = ref(0)
+function verified(p) {
+  return !p.status && Number.isSafeInteger(p.id) && p.id > 0 && p.name && p.profile?.id === p.id && p.profile.姓名 === p.name
+}
+function inspect(p, index, event) {
+  event.currentTarget.focus({ preventScroll:true })
+  origin.value = index + 1
+  detail.value = p
+}
 const sample = ref('')
 const loading = ref(true)
 const loadError = ref('')
@@ -69,7 +93,7 @@ async function load() {
   try {
     const j = await getJSON('/api/state/rumors')
     if (!alive || sequence !== loadSequence) return
-    rumors.value = j.rumors || []
+    rumors.value = j.entries ?? (j.rumors || []).map((text,index) => ({text,index}))
     sample.value = j.sample || ''
   } catch (e) {
     if (alive && sequence === loadSequence) {
@@ -80,12 +104,17 @@ async function load() {
   }
 }
 async function roll() { if (!loading.value) await load() }
-onMounted(load)
+watch([() => game.active, () => game.activeSave?.rev], () => {
+  detail.value = null
+  rumors.value = []
+  sample.value = ''
+  load()
+}, { immediate:true })
 onBeforeUnmount(() => { alive = false; loadSequence++ })
 </script>
 
 <style scoped>
-.scene-page { height: 100vh; display: flex; flex-direction: column;
+.scene-page { height: 100%; min-height: 0; display: flex; flex-direction: column;
   color: var(--ink); font-family: var(--font-song, "STSong", serif); }
 
 .topbar { display: flex; align-items: center; gap: 1rem; padding: .5rem 1.2rem; }
@@ -97,7 +126,9 @@ onBeforeUnmount(() => { alive = false; loadSequence++ })
   padding: .5rem .75rem; background: rgba(24,20,16,.7);
   border: 1px solid rgba(201,164,92,.22); border-radius: 4px;
   backdrop-filter: blur(4px); }
-.tip code { color: var(--jin-dim); font-size: .78rem; }
+.person { display:block; min-height:44px; margin:.4rem 0; padding:0 .75rem; color:var(--jin); font:inherit;
+  background:#30271c; border:1px solid #80643a; border-radius:4px; cursor:pointer; }
+.person:focus-visible { outline:2px solid var(--jin); outline-offset:2px; }
 .load-error { color: #efb4a2; font-size: .82rem; line-height: 1.8; margin: -.4rem 0 1rem; }
 .retry { margin-left: .5rem; background: rgba(201,164,92,.12); color: var(--jin);
   border: 1px solid rgba(201,164,92,.42); border-radius: 3px; padding: .15rem .6rem;
@@ -122,5 +153,4 @@ onBeforeUnmount(() => { alive = false; loadSequence++ })
 .r-idx { display: inline-block; min-width: 1.6em; color: var(--ink-dim);
   font-size: .74rem; }
 .note { color: var(--ink-dim); font-size: .75rem; margin-top: .6rem; line-height: 1.7; }
-.note code { color: var(--jin-dim); font-size: .72rem; }
 </style>

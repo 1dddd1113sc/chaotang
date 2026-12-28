@@ -27,6 +27,7 @@
 """
 
 import json
+import math
 import os
 
 ROOT = os.environ.get("YZG2_ROOT", os.path.dirname(os.path.abspath(__file__)))
@@ -47,13 +48,69 @@ def _rows(name):
 
 
 def _num(v, d=0):
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
         return d
     return v
 
 
 def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
+
+
+def final_state(uim):
+    """只有已落档的明确标记才封局。旧档未记载的死因不按当前属性倒推。"""
+    state = uim.get("__state")
+    if state in ("TUI_WEI", "DIE"):
+        return state
+    if _num(uim.get("emperorDead")) == 1:
+        return "DIE"
+    return None
+
+
+def monthly_cause(uim):
+    """按月末判定顺序只报第一项，缺失或非法寿元跳过。"""
+    age = _num(uim.get("age"))
+    if age > 61:
+        return "TUI_WEI", f"高龄退位（{age} 岁，超过 61 岁）"
+    life = _num(uim.get("shouming"), None)
+    correction = _num(uim.get("chengFaModelShouMingAdd"))
+    if life is not None and life + correction <= 0:
+        return "DIE", f"寿元已尽（寿元 {life}，修正 {correction:+}）"
+    if _num(uim.get("zhongdu")) > 0:
+        return "DIE", "中毒"
+    if _num(uim.get("zhengbian")) == 1:
+        return "DIE", "政变"
+    return None, None
+
+
+def ending_status(deep):
+    uim = (deep or {}).get("UserInfoManager") or {}
+    state = final_state(uim)
+    reason = uim.get("__ending_reason") if state else None
+    legacy = bool(state and not reason)
+    if legacy:
+        reason = "退位" if state == "TUI_WEI" else "驾崩（旧档未载死因）"
+    return {"正式": bool(state), "状态": state, "主因": reason, "旧档": legacy,
+            "寿元已载": _num(uim.get("shouming"), None) is not None,
+            "试算主因": None if state else monthly_cause(uim)[1]}
+
+
+def reset_ended_template(uim):
+    """只处理已结束的模板，保留正常年龄及有效寿元。"""
+    if not final_state(uim):
+        return
+    if _num(uim.get("age")) > 61:
+        start = _num(uim.get("startAge"))
+        uim["age"] = start if 0 < start <= 61 else 15
+    life = _num(uim.get("shouming"), None)
+    if life is not None and life + _num(uim.get("chengFaModelShouMingAdd")) <= 0:
+        uim.pop("shouming")
+    for key in ("__state", "__ending_reason", "emperorDead"):
+        uim.pop(key, None)
+    if _num(uim.get("zhongdu")) > 0:
+        uim["zhongdu"] = 0
+    if _num(uim.get("zhengbian")) == 1:
+        uim["zhengbian"] = 0
 
 
 # ══════════════════════════════════════════════════════════════
@@ -119,7 +176,7 @@ def chengfa_add(deep):
 # ① getScoreByType —— 按表直接除算的分项（type 1/2/3）
 # ══════════════════════════════════════════════════════════════
 
-def score_by_type(deep, t):
+def score_by_type(deep, t, lines=None):
     """原版 `getScoreByType(type)`：
 
         cd_score.cfg.filter(r => r.type === type).map(r =>
@@ -134,13 +191,21 @@ def score_by_type(deep, t):
         if not isinstance(r, dict) or r.get("type") != t:
             continue
         name = r.get("name")
-        if not name or name not in uim:
+        if not name:
             continue
         chushu = _num(r.get("chushu"))
         if not chushu:
             continue
-        total += _num(uim.get(name)) / chushu * _num(r.get("value"))
+        label = r.get("desc", name).strip().split("，")[0].removeprefix("玩家").removesuffix("属性")
+        total += _contribution(lines, label, _num(uim.get(name), None), chushu, _num(r.get("value")))
     return total
+
+
+def _contribution(lines, name, value, divisor, factor):
+    points = (value or 0) / divisor * factor
+    if lines is not None:
+        lines.append({"项目": name, "数值": value, "除数": divisor, "权重": factor, "得分": points})
+    return points
 
 
 def _score_value(sid):
@@ -164,7 +229,7 @@ def _city_val(c, field):
     v = c.get(key)
     if isinstance(v, list) and v:
         v = v[0]
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    return _num(v, None)
 
 
 def _avg_city(deep, field):
@@ -232,22 +297,21 @@ def _special_counts(deep):
 
 def wen_hua_score(deep, detail=None):
     """`getWenHuaScore()`：文学 + 科举次数 + 白/蓝/红名人数 + 建筑珍宝(文化)。"""
-    uim = (deep or {}).get("UserInfoManager") or {}
-    s = score_by_type(deep, 1)
+    lines = [] if detail is not None else None
+    base = s = score_by_type(deep, 1, lines)
 
     kejv_max = _score_value(0)                     # 744（62*12）
-    kejv_num = _num(((deep or {}).get("EventLockMap") or {}).get("keJvNum"))
-    kejv = min(kejv_max, kejv_num)
-    s += kejv * _score_value(1)
+    kejv_num = _num(((deep or {}).get("EventLockMap") or {}).get("keJvNum"), None)
+    kejv = min(kejv_max, kejv_num) if kejv_num is not None else None
+    s += _contribution(lines, f"科举（至多 {kejv_max} 次）", kejv, 1, _score_value(1))
 
     white, blue, red = _special_counts(deep)
-    s += white * _score_value(3)
-    s += blue * _score_value(4)
-    s += red * _score_value(5)
-    s += _score_jianzhu_zhenbao(deep, 1)
+    for name, count, sid in (("白名", white, 3), ("蓝名", blue, 4), ("红名", red, 5)):
+        s += _contribution(lines, name, count if roles(deep) else None, 1, _score_value(sid))
+    s += _contribution(lines, "建筑珍宝（离线计件）", _score_jianzhu_zhenbao(deep, 1), 1, 1)
     if detail is not None:
-        detail["文化"] = {"六维": round(score_by_type(deep, 1), 2),
-                        "科举次数": kejv, "白名": white, "蓝名": blue, "红名": red,
+        detail["文化"] = {"贡献": lines, "六维": round(base, 2),
+                        "科举次数": kejv or 0, "白名": white, "蓝名": blue, "红名": red,
                         "建筑珍宝": round(_score_jianzhu_zhenbao(deep, 1), 2),
                         "小计": round(s, 2)}
     return s
@@ -255,16 +319,18 @@ def wen_hua_score(deep, detail=None):
 
 def economy_score(deep, detail=None):
     """`getEconomicsScore()`：经济分项 + 平均治安 + 平均民心 + 人口/10万。"""
-    s = score_by_type(deep, 2)
+    lines = [] if detail is not None else None
+    base = s = score_by_type(deep, 2, lines)
     zhian = _avg_city(deep, "zhian")
     minxin = _avg_city(deep, "minxin")
     renkou = sum(_num(c.get("renkou")) for c in cities(deep) if isinstance(c, dict))
-    s += zhian * _score_value(8)
-    s += minxin * _score_value(9)
-    s += renkou / 1e5 * _score_value(10)
-    s += _score_jianzhu_zhenbao(deep, 2)
+    for name, field, value, sid in (("平均治安", "zhian", zhian, 8), ("平均民心", "minxin", minxin, 9),
+                                     ("总人口", "renkou", renkou, 10)):
+        known = any(_city_val(c, field) is not None for c in cities(deep))
+        s += _contribution(lines, name, value if known else None, 100000 if sid == 10 else 1, _score_value(sid))
+    s += _contribution(lines, "建筑珍宝（离线计件）", _score_jianzhu_zhenbao(deep, 2), 1, 1)
     if detail is not None:
-        detail["经济"] = {"国库分项": round(score_by_type(deep, 2), 2),
+        detail["经济"] = {"贡献": lines, "国库分项": round(base, 2),
                         "平均治安": round(zhian, 2), "平均民心": round(minxin, 2),
                         "人口": int(renkou), "建筑珍宝": round(_score_jianzhu_zhenbao(deep, 2), 2),
                         "小计": round(s, 2)}
@@ -273,12 +339,13 @@ def economy_score(deep, detail=None):
 
 def army_score(deep, detail=None):
     """`getArmyScore()`：军事分项 + 本国领地块数×100 + 建筑珍宝(军事)。"""
-    s = score_by_type(deep, 3)
+    lines = [] if detail is not None else None
+    base = s = score_by_type(deep, 3, lines)
     lingdi = own_lingdi_count(deep)
-    s += lingdi * _score_value(21)
-    s += _score_jianzhu_zhenbao(deep, 3)
+    s += _contribution(lines, "本国城池", lingdi if cities(deep) else None, 1, _score_value(21))
+    s += _contribution(lines, "建筑珍宝（离线计件）", _score_jianzhu_zhenbao(deep, 3), 1, 1)
     if detail is not None:
-        detail["军事"] = {"军备分项": round(score_by_type(deep, 3), 2),
+        detail["军事"] = {"贡献": lines, "军备分项": round(base, 2),
                         "本国城池": lingdi, "建筑珍宝": round(_score_jianzhu_zhenbao(deep, 3), 2),
                         "小计": round(s, 2)}
     return s
@@ -321,7 +388,7 @@ def new_end_score(deep, detail=None):
     raw = w + e + a
     if detail is not None:
         detail["难度"] = {"档位": nandu(deep), "名": difficulty_name(deep), "系数": rate,
-                        "三项和": round(raw, 2)}
+                        "三项和": round(raw, 2), "原始合计": raw}
     return int(raw * rate) if rate else int(raw)
 
 
@@ -371,53 +438,54 @@ def score_level(score):
     return int(_num(max(rows, key=lambda r: _num(r.get("max"))).get("level")))
 
 
-def _tiaojian_ok(deep, cid):
-    """判定一条 `cd_tiaojian__tiaojian`。
-
-    返回 True / False / None（**无法判定**）。无法判定的条件按原版语义「不满足」处理，
-    但会在 `unmet` 里标注原因，便于核对——不假装判过。
-    """
-    t = _rows("cd_tiaojian__tiaojian").get(str(cid)) or {}
-    typ = _num(t.get("type"))
-    val = _num(t.get("value"))
+def _condition_detail(deep, cid):
+    """缺资料的条件保持未知，不能把计分用的零值当作达成证据。"""
+    row = _rows("cd_tiaojian__tiaojian").get(str(cid)) or {}
+    typ, val = row.get("type"), row.get("value")
     uim = (deep or {}).get("UserInfoManager") or {}
+    label = (row.get("desc") or f"条件 {cid}").strip()
+    if typ in (3, 19, 10):
+        label += str(val)
+    got, actual = None, None
+    if typ == 1:
+        officers = [r for r in roles(deep) if isinstance(r, dict) and r.get("type") == 1]
+        if officers and all(_num(r.get(k), None) is not None for r in officers for k in ("zhili", "wuli")):
+            a, b = (sum(r[k] for r in officers) / len(officers) for k in ("zhili", "wuli"))
+            got, actual = a > b, f"智慧 {a:g}，武力 {b:g}"
+    elif typ in (2, 3, 13, 19):
+        cs = cities(deep)
+        fields = ("nongye", "shangye") if typ == 2 else ("guishu" if typ == 13 else row.get("name"),)
+        if cs and all(_city_val(c, field) is not None for c in cs for field in fields):
+            if typ == 2:
+                a, b = (_avg_city(deep, f) for f in fields)
+                got, actual = a >= b, f"农业 {a:g}，商业 {b:g}"
+            elif typ == 13:
+                own = own_lingdi_count(deep)
+                got, actual = own == len(cs), f"本国 {own}/{len(cs)} 城"
+            else:
+                actual = _avg_city(deep, fields[0])
+                got = actual >= val if typ == 3 else actual <= val
+    elif typ == 12:
+        actual = _num(uim.get("age"), None)
+        if actual is not None:
+            got = actual >= val
+    elif typ == 14:
+        for now, start in (("year", "startYear"), ("age", "startAge")):
+            current, initial = (_num(uim.get(key), None) for key in (now, start))
+            if current is not None and initial is not None and current >= initial:
+                actual = current - initial
+                got = actual < val
+                break
+    elif typ == 21 and cities(deep) and roles(deep):
+        import economy
+        rb = {r.get("id"): r for r in roles(deep) if isinstance(r, dict)}
+        income, cost = economy.shou_ru(deep, uim, rb), economy.zhi_chu(deep, uim, rb)
+        got, actual = cost > income, f"支出 {cost}，收入 {income}"
+    return {"条件": label, "可判定": got is not None, "达成": got, "当前": actual}
 
-    if typ == 1:      # 大臣平均智慧 > 平均武力
-        ws = [_num(r.get("zhili")) for r in roles(deep) if isinstance(r, dict) and r.get("type") == 1]
-        wu = [_num(r.get("wuli")) for r in roles(deep) if isinstance(r, dict) and r.get("type") == 1]
-        if not ws or not wu:
-            return None
-        return sum(ws) / len(ws) > sum(wu) / len(wu)
-    if typ == 2:      # 城市平均农业 >= 平均商业
-        a, b = _avg_city(deep, "nongye"), _avg_city(deep, "shangye")
-        return a >= b
-    if typ == 3:      # 我国某属性 >= value（name 为属性名）
-        name = t.get("name")
-        return _avg_city(deep, name) >= val
-    if typ == 12:     # 年龄到达 value 岁
-        return _num(uim.get("age")) >= val
-    if typ == 13:     # 统一（本国领地块 == 全国块）
-        total = len(cities(deep))
-        return total > 0 and own_lingdi_count(deep) >= total
-    if typ == 14:     # 在位时间小于 value 年
-        years = _num(uim.get("year")) - (_num(uim.get("startYear"), 0))
-        if years <= 0:
-            years = _num(uim.get("age"), 0) - (_num(uim.get("startAge"), 0))
-        return years < val
-    if typ == 19:     # 某属性 <= value
-        name = t.get("name")
-        return _avg_city(deep, name) <= val
-    if typ == 21:     # 支出大于收入
-        try:
-            import economy
-            rb = {}
-            sr = economy.shou_ru(deep, uim, rb)
-            zc = economy.zhi_chu(deep, uim, rb)
-            return zc > sr
-        except Exception:
-            return None
-    # 其余 type（5/6/7/8/9/10/11/16/18/22）离线无对应结构，如实返回 None
-    return None
+
+def _tiaojian_ok(deep, cid):
+    return _condition_detail(deep, cid)["达成"]
 
 
 def emperor_ending(deep, score):
@@ -429,20 +497,18 @@ def emperor_ending(deep, score):
     lv = score_level(score)
     rows = [v for v in _rows("cd_huangdi").values()
             if isinstance(v, dict) and _num(v.get("level")) == lv]
-    ok, unmet = [], []
+    ok, unmet, checks = [], [], []
     for r in rows:
-        bad = []
-        for cid in (r.get("tiaojianId") or []):
-            got = _tiaojian_ok(deep, cid)
-            if got is not True:
-                bad.append({"条件": _rows("cd_tiaojian__tiaojian").get(str(cid), {}).get("desc")
-                            or cid, "可判定": got is not None})
+        conditions = [_condition_detail(deep, cid) for cid in (r.get("tiaojianId") or [])]
+        checks.append({"id": r.get("id"), "name": r.get("name"), "条件": conditions})
+        bad = [item for item in conditions if item["达成"] is not True]
         if bad:
             unmet.append({"id": r.get("id"), "name": r.get("name"), "未满足": bad})
         else:
             ok.append(r)
-    pick = ok[0] if ok else (rows[0] if rows else None)
+    pick = ok[0] if ok else None
     return {"level": lv,
+            "checks": checks,
             "pick": ({"id": pick.get("id"), "name": pick.get("name"),
                       "introduction": pick.get("introduction")} if pick else None),
             "matched": [r.get("name") for r in ok],
@@ -460,6 +526,7 @@ def summary(deep):
     old = old_end_score(deep, detail)
     end = emperor_ending(deep, new)
     return {
+        "终局": ending_status(deep),
         "分数": new,
         "旧版分数": old,
         "评级": end["level"],
@@ -467,6 +534,7 @@ def summary(deep):
                  "系数": difficulty_rate(deep)},
         "结局称号": end["pick"],
         "同档可选": end["matched"],
+        "称号依据": end["checks"],
         "未满足条件": end["unmet"],
         "分项": detail,
     }

@@ -355,6 +355,9 @@ def validate_setup(setup):
         if not emp.get("hasCard"):
             raise NewGameError(f"「{emp['name']}」缺少帝卡数据（cd_card__zdyz 无此卡），"
                                "暂不能以历史模式开局")
+        mp = emp.get("map") or {}
+        if mp.get("open") is False or mp.get("huangshioff") == 1:
+            raise NewGameError(f"「{emp['name']}」的历史地图暂未开放，请另选一位皇帝")
         out["emperor"] = emp["id"]
         out["_emperor_card"] = emp
 
@@ -435,6 +438,15 @@ def _apply_to_inner(inner, setup, nandu_spec):
     if not isinstance(uim, dict):
         raise NewGameError("模板存档缺少 UserInfoManager，无法建号")
 
+    from endgame import reset_ended_template
+    reset_ended_template(uim)
+
+    for key in ("inspection", "inspectionReport", "campaignReport", "factionMissions", "factionReport"):
+        inner.pop(key, None)
+    locks = inner.get("EventLockMap") or {}
+    for key in ("graduates", "keJuNum", "everyDayEatMedicine"):
+        locks.get("dataCfg", locks).pop(key, None)
+
     # 0) 模式：先执行 defaultConfig 指令流（可能有 nandu 等覆盖）
     mode_id = setup.get("mode", 0)
     applied, skipped = _apply_mode_config(uim, mode_id)
@@ -498,10 +510,6 @@ def _apply_to_inner(inner, setup, nandu_spec):
             uim["huangdi_city_type"] = mp.get("cityType")
             uim["huangdi_nations"] = mp.get("nations")
             uim["huangdi_cities"] = mp.get("cities")
-            if mp.get("huangshioff") == 1:
-                # 原版文案：「该地图暂未开放」
-                skipped = list(skipped) + [{"来源": "历史地图",
-                                            "参数": f"{mp.get('map')}（该地图暂未开放）"}]
         if c_unknown:
             skipped = list(skipped) + [{"来源": "帝卡itemAttr", "参数": r} for r in c_unknown]
 

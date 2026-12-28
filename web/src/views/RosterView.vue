@@ -9,14 +9,14 @@
 
     <div class="grid">
       <router-link v-for="r in rows" :key="`${game.active}:${r.id}:${r.icon}`" class="card"
-           :to="{ path: '/chat/' + encodeURIComponent('role:' + r.id), query: { from: 'roster' } }" :aria-label="`召见${r.name}`">
+           :id="'roster-' + r.id" :to="{ path: '/chat/' + encodeURIComponent('role:' + r.id), query: { from: 'roster', slot: game.active, q, page, person: r.id } }" :aria-label="'召见' + r.name + ' · ' + (r.title || '名册') + ' · ' + r.id">
         <div class="icon-wrap">
           <Portrait :candidates="portraitCandidates(r.id, r.icon)" :name="r.name" />
         </div>
         <div class="meta">
           <div class="name">{{ r.name }}</div>
-          <div class="office">{{ r.guanzhi || r.zhiwu || '散职' }}</div>
-          <div class="bars">
+          <div class="office">{{ r.title || r.zhiwu || '在册人物' }} · {{ r.id }}</div>
+          <div v-if="r.zhongcheng != null || r.yexin != null" class="bars">
             <span class="b">忠 {{ r.zhongcheng ?? '?' }}</span>
             <span class="b">野 {{ r.yexin ?? '?' }}</span>
           </div>
@@ -34,12 +34,15 @@
 </template>
 
 <script setup>
-import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { useRoute } from 'vue-router'
 import { getJSON, portraitCandidates } from '../api'
 import { useGameSession } from '../game-session'
 import Portrait from '../components/Portrait.vue'
 
 const game = useGameSession()
+const route = useRoute()
+let restorePerson = null
 const rows = ref([])
 const total = ref(0)
 const page = ref(1)
@@ -61,8 +64,19 @@ async function load() {
   try {
     const result = await getJSON(url)
     if (disposed || generation !== request || slot !== game.active) return
+    if (result.save_slot && result.save_slot !== slot) {
+      rows.value = []
+      total.value = 0
+      throw new Error('存档已切换，请重读名册。')
+    }
     rows.value = result.rows || []
     total.value = result.total || 0
+    if (restorePerson != null) {
+      await nextTick()
+      if (disposed || generation !== request) return
+      document.getElementById('roster-' + restorePerson)?.focus()
+      restorePerson = null
+    }
   } catch (failure) {
     if (!disposed && generation === request) error.value = '名册暂未送达，' + failure.message
   } finally { if (!disposed && generation === request) loading.value = false }
@@ -74,15 +88,27 @@ function onSearch() {
 function go(p) { page.value = p; load() }
 watch(() => [game.active, game.activeSave?.rev], ([slot], [previousSlot]) => {
   clearTimeout(timer)
-  if (slot !== previousSlot) { rows.value = []; page.value = 1 }
+  if (slot !== previousSlot) { rows.value = []; page.value = 1; q.value = ''; restorePerson = null; restoreQuery() }
   load()
 })
-onMounted(load)
+function restoreQuery() {
+  const query = route.query
+  if (!game.active || query.slot !== game.active) return
+  q.value = typeof query.q === 'string' ? query.q : ''
+  if (query.person && Number.isSafeInteger(Number(query.page)) && Number(query.page) > 0) {
+    page.value = Number(query.page)
+    restorePerson = query.person
+  }
+}
+onMounted(() => {
+  restoreQuery()
+  load()
+})
 onBeforeUnmount(() => { disposed = true; request++; clearTimeout(timer) })
 </script>
 
 <style scoped>
-.roster { height: 100vh; overflow-y: auto; padding: 1.2rem 1.6rem; }
+.roster { height: 100%; min-height: 0; overflow-y: auto; padding: 1.2rem 1.6rem; }
 .head { display: flex; align-items: baseline; gap: 1rem; margin-bottom: 1rem; }
 h1 { font-size: 1.4rem; color: var(--jin); letter-spacing: .3em; }
 .total { color: var(--ink-dim); }

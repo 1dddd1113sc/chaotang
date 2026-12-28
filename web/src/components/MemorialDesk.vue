@@ -22,7 +22,7 @@ const props=defineProps({primary:Boolean}),inShell=inject('game-shell',false)
 const game=useGameSession(),router=useRouter(),route=useRoute(),open=ref(false)
 function openDesk(){open.value=true}
 function goPending(){open.value=false;router.push({path:'/court',query:{panel:'pending'}})}
-function summon(it){game.markRead(it.key);open.value=false;router.push({path:'/chat/'+encodeURIComponent(it.role),query:{from:route.path.slice(1),say:'请详奏：'+it.title}})}
+function summon(it){game.markRead(it.key);open.value=false;router.push({path:'/chat/'+encodeURIComponent(it.role),query:{from:route.path.slice(1),slot:game.active,say:'请详奏：'+it.title}})}
 onMounted(()=>{if(props.primary||!inShell)window.addEventListener('yzg2:open-memorial-desk',openDesk)})
 onBeforeUnmount(()=>window.removeEventListener('yzg2:open-memorial-desk',openDesk))
 </script>

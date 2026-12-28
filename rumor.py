@@ -110,6 +110,27 @@ def _name_of(role):
     return str(role.get("name") or "")
 
 
+class _Dispatch(str):
+    """月结仍接收正文，追加记录时一并保存生成时已知的人物，不反查姓名。"""
+
+    def __new__(cls, text, *roles, status=""):
+        item = super().__new__(cls, text)
+        item.people = []
+        for role in roles:
+            if not role or not _name_of(role).strip():
+                continue
+            rid = _role_id(role.get("id"))
+            if rid is not None:
+                item.people.append({"id": rid, "name": _name_of(role), "status": status})
+        return item
+
+
+def _role_id(value):
+    if isinstance(value, str) and value.isdecimal() and len(value) < 20:
+        value = int(value)
+    return value if type(value) is int and value > 0 else None
+
+
 def render_word2(reason_id, role, others=None, rng=None):
     """按原版 addReason 生成一条传闻正文；该事由 even=0 时返回空串。
 
@@ -132,6 +153,7 @@ def render_word2(reason_id, role, others=None, rng=None):
     text = text.replace("{门派名}", _w.faction_of(role) or "")
     nm = _name_of(role)
     text = text.replace("{名字}", nm).replace("{名称}", nm)
+    rival = None
     if "{随机人物}" in text:
         pool = [o for o in (others or [])
                 if isinstance(o, dict) and o.get("name") and o.get("name") != role.get("name")]
@@ -151,7 +173,7 @@ def render_word2(reason_id, role, others=None, rng=None):
             else:
                 winner = str(rng.choice([nm, rival.get("name")]))
             text = _RIVAL_RULE.sub(winner, text)
-    return _strip_tags(text)
+    return _Dispatch(_RIVAL_RULE.sub("不知何人", _strip_tags(text)), role, rival)
 
 
 def rumor_for_role(role, others=None, rng=None):
@@ -163,6 +185,8 @@ def rumor_for_role(role, others=None, rng=None):
     rng = rng or random
     tbl = reason_table()
     cands = [k for k, v in tbl.items() if v.get("even") == 1 and v.get("word2")]
+    if not any(isinstance(o, dict) and o.get("name") and o.get("name") != role.get("name") for o in others or []):
+        cands = [k for k in cands if "{随机人物}" not in tbl[k]["word2"]]
     if not cands:
         return ""
     return render_word2(rng.choice(cands), role, others, rng)
@@ -171,23 +195,23 @@ def rumor_for_role(role, others=None, rng=None):
 def rumor_huashan(role):
     """华山论剑夺冠传闻（原版 awardHuaShanLunJian，并给 shengWangUp+200）。"""
     import wulin as _w
-    return _strip_tags(
+    return _Dispatch(_strip_tags(
         "听说%s%s%s%s取得了这次华山论剑的胜利，其使用的%s真是登峰造极，"
         "很多江湖上的人都想拜入其门下，一窥%s的风采。"
         % (_w.faction_of(role) or "", _w.office_of(role) or "",
            _w.title_of(role) if _w.title_of(role) != "—" else "",
            _name_of(role), role.get("zhaoShi") or "绝学",
-           role.get("zhaoShi") or "绝学"))
+           role.get("zhaoShi") or "绝学")), role)
 
 
 def rumor_zhenbao(role, treasure_name):
     """祖师秘籍现世传闻（原版给 武力+5）。"""
     import wulin as _w
-    return _strip_tags(
+    return _Dispatch(_strip_tags(
         "传闻%s%s%s%s获得了【%s】，不知会不会再带来江湖的腥风血雨。【%s武力+5】"
         % (_w.faction_of(role) or "", _w.office_of(role) or "",
            _w.title_of(role) if _w.title_of(role) != "—" else "",
-           _name_of(role), treasure_name, _name_of(role)))
+           _name_of(role), treasure_name, _name_of(role))), role)
 
 
 def rumor_retire(role):
@@ -195,8 +219,8 @@ def rumor_retire(role):
     import wulin as _w
     if (_w.level_of(role) or 0) <= 2:
         return ""
-    return " %s%s【%s】年事已高，宣布退出江湖" % (
-        _w.faction_of(role) or "", _w.office_of(role) or "", _name_of(role))
+    return _Dispatch(" %s%s【%s】年事已高，宣布退出江湖" % (
+        _w.faction_of(role) or "", _w.office_of(role) or "", _name_of(role)), role, status="退隐")
 
 
 def rumor_death(role, rng=None):
@@ -227,7 +251,7 @@ def rumor_death(role, rng=None):
     for a in args:
         out = out.replace("{%text}", a, 1)
     out = out.replace("{%text}", "")          # 占位符比参数多时不留残渣
-    return _strip_tags(out)
+    return _Dispatch(_strip_tags(out), role, status="已故")
 
 
 def current_rumors(deep):
@@ -242,6 +266,51 @@ def current_rumors(deep):
     return out
 
 
+def rumor_entries(deep):
+    """按同一份存档核实名册。旧档纯正文、重复编号、改名均不猜测。"""
+    import wulin
+    from core.role_state import is_present
+
+    rows = ((deep or {}).get("EventLockMap") or {}).get("jiangHuChuanWen") or []
+    roster, latest, entries = {}, {}, []
+    for role in ((deep or {}).get("roleManagr") or {}).get("dataMap") or []:
+        if isinstance(role, dict) and (rid := _role_id(role.get("id"))) is not None:
+            roster[rid] = None if rid in roster else role
+    for pos, row in enumerate(rows):
+        if not isinstance(row, dict) or not isinstance(row.get("content"), str) or not row["content"].strip():
+            continue
+        entry = {"index": pos, "text": _strip_tags(row["content"]), "people": []}
+        entries.append(entry)
+        if not isinstance(row.get("people"), list):
+            continue
+        for ref in row["people"]:
+            if not isinstance(ref, dict):
+                continue
+            rid, name = _role_id(ref.get("id")), ref.get("name")
+            if rid is None or not isinstance(name, str) or not name.strip():
+                continue
+            entry["people"].append({"id": rid, "name": name})
+            status = ref.get("status") if ref.get("status") in ("退隐", "已故") else ""
+            latest[rid, name] = (status, entry["text"])
+    profiles = {}
+    for entry in entries:
+        for person in entry["people"]:
+            rid, name = person["id"], person["name"]
+            role = roster.get(rid)
+            status, last = latest[rid, name]
+            if not role or role.get("name") != name or not wulin.is_wulin(role):
+                status = status or "失联"
+            elif not is_present(role):
+                status = "已故"
+            if status:
+                person.update(status=status, last=last)
+            else:
+                if rid not in profiles:
+                    profiles[rid] = wulin.profile(role)
+                person["profile"] = {**profiles[rid], "id": rid}
+    return entries
+
+
 def append_rumor(deep, text):
     """往 jiangHuChuanWen 追加一条（原地改 deep）。返回最终条数。"""
     elm = (deep or {}).get("EventLockMap")
@@ -252,7 +321,10 @@ def append_rumor(deep, text):
         arr = []
         elm["jiangHuChuanWen"] = arr
     if text:
-        arr.append({"content": text})
+        row = {"content": str(text)}
+        if isinstance(text, _Dispatch) and text.people:
+            row["people"] = text.people
+        arr.append(row)
     return len(arr)
 
 

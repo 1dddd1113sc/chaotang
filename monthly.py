@@ -97,6 +97,123 @@ class Step:
         return {"步骤": self.name, "说明": self.notes, "变更": self.fields}
 
 
+def security_events(deep, st, *, apply=True, rng=None):
+    """本期安检先判后减。预警与兵变分开，不替玩家处置任何人。"""
+    import actions
+    import random
+    user = deep.get('UserInfoManager') or {}
+    remaining = actions.security_check_status(deep)['remaining']
+    if remaining is None:
+        st.note('安检回合资料异常，本月未判宫禁风险。')
+        return
+    central = [r for r in actions._in_office_chaochen(deep)
+               if actions.role_present(r) and r.get('state') in (None, 0)
+               and r.get('guanzhi') not in (1, 2, 16, 24) and r.get('city') in (None, -1)
+               and r.get('guishu', 1) == 1]
+    values = [_num(r.get('zhongcheng'), -1) for r in central]
+    average = sum(values) / len(values) if values and all(0 <= v <= 100 for v in values) else None
+    rate = 13 if remaining else 3
+    # 独立的月度抽取不会挪动科举、派差等事件的随机序列。
+    seed = '|'.join(str(user.get(key, '')) for key in ('guohao', 'xing', 'name', 'year', 'month', 'huihe'))
+    roll = (rng or random.Random('security|' + seed)).randrange(100) if central and apply else None
+    alert = roll is not None and roll < rate
+    spy = bool(average is not None and average < 50 and remaining == 0
+               and user.get('juben') != 'hougong' and not user.get('noCiShaEffect') and not deep.get('noCiShaEffect'))
+    reasons = []
+    if alert:
+        reasons.append(f'百官警觉，查得叛变风声（安检余 {remaining} 回合，抽值 {roll} 低于 {rate}）')
+    if spy:
+        reasons.append(f'宫禁刺杀预警（在朝忠诚均值 {average:g} 低于 50，未启安检）')
+    if not apply and central:
+        st.note(f'宫禁预览 · 百官警觉概率 {rate}%，正式月结时抽取。')
+    for reason in reasons:
+        st.note(reason)
+    if apply:
+        deep['securityReport'] = dict(turn=user.get('huihe'), remaining=remaining, grade=9 if remaining else 10,
+                                      loyalty=average, rate=rate, roll=roll, alert=alert, spy=spy, reasons=reasons)
+
+
+def settle_factions(deep, st):
+    import random
+    import actions
+    from core.role_state import is_present
+    missions = deep.pop("factionMissions", [])
+    if not missions:
+        return
+    roster = actions.duty_roster(deep)
+    reports = []
+    details = []
+    for m in missions:
+        actor = roster.get(m["actor"])
+        party, op = m["party"], m["op"]
+        members = actions.faction_members(deep, m)
+        before = actions.faction_snapshot(members, party)
+        report = f"{m['name']}{op}{m['target_name'] or actions.FACTION_NAMES[party] + '派'}"
+        if (not is_present(actor) or actor.get("type") != 8 or actor["name"] != m["name"] or not members
+                or (m["target"] is not None and (members[0]["name"] != m["target_name"]
+                                               or actions.office_block(deep, members[0])))):
+            report += "，名籍有变，撤差"
+        elif random.randrange(100) >= m["skill"]:
+            report += "，未成"
+        else:
+            for member in members:
+                if op == "打压":
+                    member["yexin"] = max(0, _num(member.get("yexin")) - 3)
+                elif op == "谋害":
+                    member.update(state=1, guanzhi=0, city=-1, shouming=0)
+                else:
+                    closeness = list(member.get("paixi_qingmidu") or []) + [0, 0, 0]
+                    closeness[party] = max(0, _num(closeness[party]) - (15 if op == "离间" else 5))
+                    member["paixi_qingmidu"] = closeness[:3]
+            report += f"，办成，涉及 {len(members)} 人"
+        after = actions.faction_snapshot(members, party)
+        changed = sum(a != b for a, b in zip(before, after))
+        report += f'，实际影响 {changed} 人'
+        details.append(dict(turn=(deep.get('UserInfoManager') or {}).get('huihe'), actor=m['actor'],
+                            initial=m.get('before'), before=before, after=after, changed=changed))
+        reports.append(report)
+        st.note(report)
+    deep["factionReport"] = reports
+    deep['factionDetail'] = details
+
+
+def settle_inspection(deep, st):
+    import war
+    order = deep.get("inspection")
+    turn = _num(deep.get("UserInfoManager", {}).get("huihe"))
+    if not order or turn < order["due"]:
+        return
+    city = war.find_city(deep, order["city_id"])
+    officer = _roles_by_id(deep).get(order["officer"])
+    report = f"{order['name']}赴{order['city']}{order['op']}"
+    outcome = dict(order, turn=turn, support=0, security=0, merit=0, cancelled=True)
+    from core.role_state import is_present
+    if not city or city.get("guishu") != 1 or city.get("name") != order["city"]:
+        report += "，城池已易主，差遣取消"
+    elif (not is_present(officer) or officer.get("type") != 1 or officer.get("name") != order["name"]
+          or officer.get("guanzhi") != order["office"]):
+        report += "，御史离任，差遣取消"
+    else:
+        key = "_minxin" if "_minxin" in city else "minxin"
+        before = _num(city.get(key))
+        city[key] = max(before, min(100, before + (8 if order["op"] == "赈灾" else 3)))
+        outcome.update(support=city[key] - before, merit=10, cancelled=False)
+        report += f"，民心 +{city[key] - before}"
+        if order["op"] == "监工":
+            security = _num(city.get("zhian"))
+            city["zhian"] = max(security, min(100, security + 5))
+            outcome["security"] = city["zhian"] - security
+            report += f"，治安 +{city['zhian'] - security}"
+        officer["gongxun"] = _num(officer.get("gongxun")) + 10
+        report += "，功勋 +10"
+    deep["inspectionReport"] = report
+    outcome["text"] = report
+    deep["inspectionResult"] = outcome
+    del deep["inspection"]
+    st.note(report)
+    return outcome
+
+
 def step_junbu(deep, st):
     """① `CountryEvent.junBuUpdate`：新募兵到期到位。"""
     uim = deep.setdefault("UserInfoManager", {})
@@ -114,32 +231,32 @@ def step_junbu(deep, st):
             uim["newConscriptionNum"] = 0
 
 
+def tax_preview(deep, tiers):
+    """只推进与税账有关的字段。到营新兵按正式月结顺序计入当月军费。"""
+    uim = dict(deep.get("UserInfoManager") or {})
+    _advance_calendar(uim)
+    step_junbu({"UserInfoManager": uim}, Step("新募兵到位"))
+    return economy.tax_comparison(deep, uim, tiers)
+
+
 def step_money(deep, st, uim_override=None):
     """② `SalaryManager.updateSalaryMonth`：收支入账 + 季度结算（economy.py 口径）。"""
     uim = deep.setdefault("UserInfoManager", {})
     rb = _roles_by_id(deep)
     shou = economy.shou_ru(deep, uim, rb)
     zhi = economy.zhi_chu(deep, uim, rb)
-    rows = uim.get("monthMoneys")
-    if not isinstance(rows, list):
-        rows = []
-    rows.append([shou, zhi])
-    if len(rows) > 12:
-        rows = rows[-12:]
+    rows, settled, amount = economy.month_bill(uim, shou, zhi)
+    statement = economy.treasury_statement(uim, rows=rows, settled=settled, amount=amount)
     uim["monthMoneys"] = rows
-
-    # 季度结算：闸门是 huihe（不是 month）
-    salary_huihe = _num(uim.get("salary_huihe"))
-    dianzheng = _num(uim.get("dianzheng_huihe")) or 3
+    economy.ensure_ledger(uim, statement["opening"])
     huihe = _num(uim.get("huihe"))
-    settled = False
-    if huihe >= salary_huihe + dianzheng:
-        amount = economy.get_month_total_money(rows)
+    if settled:
         before = _num(uim.get("money"))
-        uim["money"] = before + amount
+        uim["money"] = statement["closing"]
         uim["salary_huihe"] = huihe
         uim["monthMoneys"] = []          # 原版结算后清空
-        settled = True
+        # 完整保留最近一期已结账单，新一季从结余起算。
+        uim["treasuryLedger"] = {"opening": uim["money"], "last": statement}
         st.field("money", before, before + amount)
         st.note(f"季度结算：入账 {amount:,} 两（{len(rows)} 个月平均盈余）")
         # 原版此时发 `zouZheId=10`（收入报告·户部）折子
@@ -261,7 +378,7 @@ def step_taizi_pian(deep, st):
 #   · yearUpdate() —— 年：yearAddPalacePeople=0, yearSelectQueend=0, zuChuangMiJi=0
 #   · 构造函数     —— 其余全部初值（不做重置）
 # 我方另有三个「月计数」类键（congxingNum/xuanXiuNum/xiuNvNum）在重建版里也按月清零。
-LOCK_RESET_KEYS = ("congxingNum", "xuanXiuNum", "xiuNvNum")
+LOCK_RESET_KEYS = ("keJuNum", "congxingNum", "xuanXiuNum", "xiuNvNum")
 
 
 def _lockmap(deep):
@@ -520,6 +637,9 @@ def step_tianlao(deep, st):
         stay = z.get("stayTime")
         if (r.get("type") == 214 and r.get("state") == 0
                 and isinstance(stay, (int, float)) and huihe >= stay):
+            if z.get('caseNo') is not None:
+                import actions
+                actions.log_custody(deep, r, '刑满销号', closed=True)
             freed.append(r.get("name") or f"#{r.get('id')}")
             continue
         keep.append(r)
@@ -547,7 +667,7 @@ def step_bingbian(deep, st):
     uim["wuShiJunDuiBingBian"] = 0
 
 
-def step_death(deep, st):
+def step_death(deep, st, apply=True):
     """⑫ 月末黑天鹅：死亡/退位（`MainManager.userDeadEvent`）。
 
     原版顺序：age > 61 + 修正 → 退位；否则 `shouming + 惩罚修正 <= 0` → 驾崩；
@@ -557,24 +677,16 @@ def step_death(deep, st):
     ⚠ 实测活动档**没有 shouming 字段**（None）——不能把「缺字段」当成「寿元为 0」，
        否则每月误报驾崩。只有字段**存在且为数字**时才判寿元。
     """
-    uim = deep.setdefault("UserInfoManager", {})
-    age = _num(uim.get("age"))
-    if age > 61:
-        st.note(f"皇帝年 {age}，超退位线（61）")
-        uim["__state"] = "TUI_WEI"
+    from endgame import final_state, monthly_cause
+    uim = deep.get("UserInfoManager") or {}
+    if final_state(uim):
         return
-    shouming = uim.get("shouming")
-    if isinstance(shouming, (int, float)) and not isinstance(shouming, bool):
-        if shouming + _num(uim.get("chengFaModelShouMingAdd")) <= 0:
-            st.note(f"寿元已尽（shouming={shouming}）→ 驾崩")
-            uim["__state"] = "DIE"
-            return
-    if _num(uim.get("zhongdu")) > 0:
-        st.note("中毒（zhongdu>0）→ 驾崩（原版无清毒手段）")
-        uim["__state"] = "DIE"
-    elif _num(uim.get("zhengbian")) == 1:
-        st.note("政变 → 驾崩")
-        uim["__state"] = "DIE"
+    state, reason = monthly_cause(uim)
+    if state:
+        st.note(("" if apply else "试算 · ") + reason + (" → 驾崩" if state == "DIE" else ""))
+        if apply:
+            uim["__state"] = state
+            uim["__ending_reason"] = reason
 
 
 def step_harem(deep, st):
@@ -688,6 +800,15 @@ def step_wanguo(deep, st):
       * `waijiao` / `suoyao` 月标记递减（1→0）；
       * `_guanxi` 各 [关系, 好感] 好感 -1，归零恢复普通关系。
     """
+    import actions
+    # 在任一方递减前核对期限，防止单边旧档到期后仍显示原关系。
+    expiring = []
+    for country in deep.get("shiLiMap") or []:
+        if not isinstance(country, dict) or not country.get("name"):
+            continue
+        relation, favor = actions._diplomacy_relation_pair(deep, country)
+        if relation and favor <= 1:
+            expiring.append((country, "同盟" if relation == 1 else "臣属"))
     uim = deep.setdefault("UserInfoManager", {})
     fq = uim.get("fengQiCool")
     if isinstance(fq, (int, float)) and fq > 0:
@@ -710,6 +831,8 @@ def step_wanguo(deep, st):
                     after.append(left)
             c["maoyi"] = after
             st.field(f"{label}.maoyi", before, after)
+            if not after:
+                st.note(f"{label}商队期满，可重新通商")
         for key, title in (("waijiao", "本月外交"), ("suoyao", "本月索贡")):
             before = c.get(key)
             if isinstance(before, (int, float)) and not isinstance(before, bool) and before > 0:
@@ -732,6 +855,9 @@ def step_wanguo(deep, st):
                     changed += 1
             if changed:
                 st.note(f"{label}关系好感月度衰减 {changed} 条")
+    for country, kind in expiring:
+        actions._end_country_relation(deep, country)
+        st.note(f"与{country['name']}的{kind}关系自然到期，双方好感清零，敌意未变")
 
 
 def step_citynpc(deep, st, apply=True):
@@ -972,6 +1098,19 @@ def run(doc_or_deep, advance_clock=True, apply=True, strict=False):
             cards.reset_accounting()
 
 
+def _advance_calendar(uim):
+    uim["huihe"] = _num(uim.get("huihe")) + 1
+    m = _num(uim.get("month")) + 1
+    rolled = m >= 12
+    if rolled:
+        m = 0
+        uim["year"] = _num(uim.get("year")) + 1
+        uim["age"] = _num(uim.get("age")) + 1
+    uim["month"] = m
+    uim["season"] = "春夏秋冬"[int(m) // 3]
+    return rolled
+
+
 def _run(doc_or_deep, advance_clock=True, apply=True, strict=False):
     """跑一个月的结算。
 
@@ -993,28 +1132,21 @@ def _run(doc_or_deep, advance_clock=True, apply=True, strict=False):
     import cards as _cards
     _cards.set_evidence(deep)
     cities = _hold(deep)
-    huihe_before = _num(uim.get("huihe"))
-    month_before = _num(uim.get("month"))
-
-    year_rolled = False
-    if advance_clock:
-        uim["huihe"] = huihe_before + 1
-        m = month_before + 1
-        if m >= 12:
-            m = 0
-            year_rolled = True
-            uim["year"] = _num(uim.get("year")) + 1
-            uim["age"] = _num(uim.get("age")) + 1
-        uim["month"] = m
-        uim["season"] = "春夏秋冬"[int(m) // 3]
+    year_rolled = _advance_calendar(uim) if advance_clock else False
 
     steps = []
     settled = False
+    inspection_result = None
     for key, label in STEPS:
         st = Step(label)
         try:
             if key == "lockMap":
+                if advance_clock:
+                    security_events(deep, st, apply=apply)
                 step_lockmap(deep, st, year_rolled=year_rolled)
+                if advance_clock:
+                    inspection_result = settle_inspection(deep, st)
+                    settle_factions(deep, st)
             elif key == "junBu":
                 step_junbu(deep, st)
             elif key == "money":
@@ -1028,6 +1160,15 @@ def _run(doc_or_deep, advance_clock=True, apply=True, strict=False):
                 if advance_clock:
                     import harem
                     harem.progress_month(deep, st)
+                    if deep.get("chuZhenData"):
+                        import medical
+                        medical.progress_month(deep, st, apply=apply)
+                    import xingdou
+                    xingdou.progress_month(deep, st)
+                    import story_inventory
+                    story_inventory.progress_month(deep, st)
+                    import encounter_story
+                    encounter_story.progress_month(deep, st)
             elif key == "nubi":
                 step_nubi(deep, st, fill=apply)
             elif key == "duoquan":
@@ -1059,7 +1200,7 @@ def _run(doc_or_deep, advance_clock=True, apply=True, strict=False):
             elif key == "bingbian":
                 step_bingbian(deep, st)
             elif key == "death":
-                step_death(deep, st)
+                step_death(deep, st, apply=apply)
             elif key == "citynpc":
                 step_citynpc(deep, st, apply=apply)
             elif key == "wulinrumor":
@@ -1072,7 +1213,15 @@ def _run(doc_or_deep, advance_clock=True, apply=True, strict=False):
             if strict:
                 raise RuntimeError(f"月结「{label}」失败：{e}") from e
             st.note(f"!! 该步异常：{type(e).__name__}: {e}")
-        steps.append(st.as_dict())
+        step = st.as_dict()
+        step["key"] = key
+        if key in ("fanrenCreate", "nubi", "harem", "citynpc", "wulinrumor") or (
+            key == "lockMap" and deep.get("factionReport") and any(
+                line in st.notes for line in deep["factionReport"]
+            )
+        ):
+            step["random"] = True
+        steps.append(step)
 
     rb = _roles_by_id(deep)
     report = {
@@ -1083,6 +1232,9 @@ def _run(doc_or_deep, advance_clock=True, apply=True, strict=False):
         "岁入": economy.shou_ru(deep, uim, rb),
         "岁出": economy.zhi_chu(deep, uim, rb),
         "季度结算": settled,
+        "inspection": deep.get("inspection"),
+        "inspectionResult": inspection_result,
+        "statement": (uim["treasuryLedger"]["last"] if settled else economy.treasury_statement(uim)),
         "卡牌层": card_layer(),
         "卡牌账": __import__("cards").accounting(),
     }

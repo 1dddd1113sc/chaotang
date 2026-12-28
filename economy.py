@@ -57,6 +57,12 @@ def tax_pct(uim):
     return s if 0 < s <= 100 else 15
 
 
+def tax_level(uim):
+    """旧档可直接存百分数，非标准税率只用于对照，不强行归入五档。"""
+    pct = tax_pct(uim)
+    return next((level for level, rate in _TAX_PCT.items() if rate == pct), None)
+
+
 def _city_shou_ru_rate(city, kind=None):
     """原版 getCityShouRuRate：城市收入总率（卡牌/建筑加成），离线档无卡牌层 → 0。"""
     return 0.0
@@ -176,22 +182,41 @@ def _tbl(kind):
     return _tables().get(kind) or {}
 
 
-def _salary_percent(uim, office):
-    """俸档百分比：从 storageData 俸囊读该官职档位，再查 cd_positions__salary.percent。"""
-    sd = (uim.get("storageData") or {})
-    bag = ((sd.get("saveData") or {}).get("14") or {})
-    tier = None
-    for e in bag.values():
-        if isinstance(e, dict) and e.get("1") == office:
-            t = e.get("3")
-            if isinstance(t, int) and not isinstance(t, bool):
-                tier = t
-            break
-    if tier is None:
-        tier = 4                       # 缺省常俸（与游戏口径一致）
-    spec = _tbl("salary").get(tier) or {}
-    p = spec.get("percent")
-    return p if isinstance(p, (int, float)) and not isinstance(p, bool) else 0
+def salary_tier(deep, office):
+    """调俸落在存档顶层的 14 号俸囊。兼容只在皇帝字段下存俸档的旧档。"""
+    for owner in (deep, deep.get("UserInfoManager") or {}):
+        bag = ((owner.get("storageData") or {}).get("saveData") or {}).get("14") or {}
+        for row in bag.values():
+            if isinstance(row, dict) and row.get("1") == office:
+                level = row.get("3")
+                return level if type(level) is int else 4
+    return 4
+
+
+def officer_salary(role, year, level):
+    """各档只改变官职俸银，爵位俸单计，两项都按仕龄折算。"""
+    pct = _num((_tbl("salary").get(level) or {}).get("percent"))
+    base = _officer_gongzi(role.get("guanzhi")) * (100 + pct) / 100
+    multiplier = math.floor(_num(role.get("shiling")) / 5) + 1 if year >= 5 else 1
+    return (base + _jvewei_gongzi(role)) * multiplier
+
+
+def salary_plans(deep):
+    """按下次月结的年份汇总同一职号的所有领俸人，含跨年触发的仕龄加俸。"""
+    uim = deep.get("UserInfoManager") or {}
+    month = _num(uim.get("month")) + 1
+    year = _num(uim.get("year")) + month // 12
+    groups = {}
+    for role in _roles_by_id(deep).values():
+        if role.get("type") in (RT_CHEN, RT_TAIYI, RT_NEITING) and role.get("guanzhi"):
+            groups.setdefault(role["guanzhi"], []).append(role)
+    plans = {}
+    for office, group in groups.items():
+        tier = salary_tier(deep, office)
+        amounts = [round(sum(officer_salary(r, year, lv) for r in group)) for lv in range(9)]
+        plans[office] = {"current": tier, "amounts": amounts, "holders": len(group),
+                         "next_year": year, "next_month": month % 12}
+    return plans
 
 
 def _officer_gongzi(office):
@@ -275,12 +300,7 @@ def zhi_chu(deep, uim, roles_by_id):
             office = r.get("guanzhi")
             if not office:
                 continue
-            base = _officer_gongzi(office) * (1 + 0.01 * _salary_percent(uim, office))
-            base += _jvewei_gongzi(r)
-            if year >= 5:
-                # 原版 salaryReview：在位越久俸禄越高
-                base *= (math.floor(_num(r.get("shiling")) / 5) + 1)
-            e += base
+            e += officer_salary(r, year, salary_tier(deep, office))
 
     # ⑤ 后宫 = getHouGongNormalCost（按类型集合 + 查表俸银）
     for r in roles_by_id.values():
@@ -313,6 +333,72 @@ def get_month_total_money(month_moneys, chen_skill_pct=0, yuanzu_bonus=0):
     return e
 
 
+def month_bill(uim, income, expense):
+    """试算和落档共用同一份月账。只追加本月收支，不改传入的历史。"""
+    previous = uim.get("monthMoneys")
+    rows = previous[-11:] if isinstance(previous, list) else []
+    rows.append([income, expense])
+    due = _num(uim.get("salary_huihe")) + (_num(uim.get("dianzheng_huihe")) or 3)
+    settled = _num(uim.get("huihe")) >= due
+    return rows, settled, get_month_total_money(rows) if settled else 0
+
+
+def record_spend(uim, before, after):
+    """只记实际扣掉的金额。旧档从首次可核实的余额起算。"""
+    ledger = ensure_ledger(uim, before)
+    ledger["spent"] = _num(ledger.get("spent")) + before - after
+
+
+def ensure_ledger(uim, opening):
+    ledger = uim.get("treasuryLedger")
+    if not isinstance(ledger, dict):
+        ledger = uim["treasuryLedger"] = {"opening": opening, "spent": 0}
+    else:
+        ledger.setdefault("opening", opening)
+        ledger.setdefault("spent", 0)
+    return ledger
+
+
+def treasury_statement(uim, *, rows=None, settled=False, amount=0):
+    """本季期初与即时扣款独立于月账。收支以外的变动按净额单列。"""
+    ledger = uim.get("treasuryLedger")
+    ledger = ledger if isinstance(ledger, dict) else {}
+    cash = _num(uim.get("money"))
+    opening = _num(ledger.get("opening"), cash)
+    spent = _num(ledger.get("spent"))
+    received = _num(ledger.get("received"))
+    if rows is None:
+        rows = uim.get("monthMoneys")
+    if not isinstance(rows, list):
+        rows = []
+    return {"opening": opening, "spent": spent, "received": received,
+            "other": cash - opening + spent - received,
+            "amount": amount, "closing": cash + amount, "settled": settled,
+            "turn": _num(uim.get("huihe")), "year": _num(uim.get("year")),
+            "month": _num(uim.get("month")),
+            "rows": [row[:2] for row in rows if isinstance(row, list) and len(row) >= 2]}
+
+
+def tax_comparison(deep, next_uim, tiers):
+    """下次月结的五档对照，所有选项均沿用同一份人口、兵力、俸禄和往月账。"""
+    roles = _roles_by_id(deep)
+    expense = zhi_chu(deep, next_uim, roles)
+
+    def option(uim, level):
+        income = shou_ru(deep, uim, roles)
+        _, settled, amount = month_bill(uim, income, expense)
+        return {"level": level, "name": (tiers.get(level) or {}).get("name", "旧档"),
+                "value": tax_pct(uim), "income": income, "expense": expense,
+                "net": income - expense, "settled": settled, "amount": amount,
+                "closing": _num(uim.get("money")) + amount}
+
+    options = [option(dict(next_uim, shuilv=level), level) for level in _TAX_PCT]
+    level = tax_level(next_uim)
+    return {"year": _num(next_uim.get("year")), "month": next_uim["month"], "turn": next_uim["huihe"],
+            "current": options[level] if level is not None else option(next_uim, None),
+            "tiers": options}
+
+
 def _roles_by_id(deep):
     out = {}
     for r in ((deep.get("roleManagr") or {}).get("dataMap") or []):
@@ -328,8 +414,7 @@ def monthly_node(deep):
     """
     uim = (deep or {}).get("UserInfoManager") or {}
     rb = _roles_by_id(deep or {})
-    cities = [c for c in (deep.get("cityMap") or [])
-              if isinstance(c, dict) and c.get("guishu") in (1, None)]
+    cities = _hold(deep or {})
     return {
         "shouRu": shou_ru(deep or {}, uim, rb),
         "zhiChu": zhi_chu(deep or {}, uim, rb),

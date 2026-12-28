@@ -15,6 +15,7 @@
       <div class="favor-bar">
         <button class="fbtn" :disabled="!companionPool.length" @click="flipCard">翻牌侍寝</button>
         <button class="fbtn" @click="showRank = !showRank">晋封位分</button>
+        <router-link to="/palace-notes" class="fbtn sub selection-link">内廷见闻</router-link>
         <span class="favor-tip" v-if="flipTip">{{ flipTip }}</span>
       </div>
       <nav v-if="roomOptions.length" class="residences" aria-label="后宫居所">
@@ -44,15 +45,17 @@
         <router-link class="fbtn sub selection-link" to="/chuxiu">移驾储秀殿</router-link>
         <button class="fbtn sub" @click="lihouOpen=true">立后</button>
         <button class="fbtn sub" @click="feihouOpen=true">废后</button>
+        <button v-if="sealHeld" class="fbtn sub" @click="summon(currentQueen)">召见持宝人 · {{ currentQueen.holder }}</button>
         <button v-if="currentQueen" class="fbtn sub" @click="openSeal(currentQueen)">
           {{ currentQueen.holds_queen_seal ? '收回册宝' : '奉还册宝' }}
         </button>
       </div>
       <!-- 皇嗣办理统一进入宗人府，避免把只读史官问答伪装成子女召对。 -->
       <div class="favor-bar subhalls">
-        <button class="fbtn sub child" @click="$router.push('/zongren')">皇嗣名册</button>
-        <button class="fbtn sub child" @click="$router.push('/zongren')">择师教养</button>
-        <button class="fbtn sub child" @click="$router.push('/zongren')">立储奏议</button>
+        <button class="fbtn sub child" @click="$router.push('/zongren?from=harem')">皇嗣名册</button>
+        <button class="fbtn sub child" @click="$router.push('/zongren?from=harem&panel=rites')">成长礼单</button>
+        <button class="fbtn sub child" @click="$router.push('/zongren?from=harem&panel=zeshi')">择师教养</button>
+        <button class="fbtn sub child" @click="$router.push('/zongren?from=harem&panel=lichu')">立储奏议</button>
       </div>
       <div v-if="showRank" class="rank-panel">
         <span class="rank-tip">先点下方妃嫔选定，再点位分——直达司礼监拟办晋封/降位折子，候陛下朱批真写档。</span>
@@ -97,8 +100,11 @@
                     @click="lihouTarget=c">{{ c.holder }}</button>
           </span></div>
         <p v-if="lihouTarget" class="note">宠爱 {{ lihouTarget.profile?.attrs?.宠爱 ?? '—' }} · 册封礼 {{ formatFee(queenFee) }} · 御批后迁入中宫。旧后将降为贵嫔，宠爱减 100。</p>
-        <p v-else-if="sealHeld" class="note">现任皇后 {{ currentQueen.holder }} 尚持册宝，须先收回诏册与宝印，方可改立新后。</p>
-        <p v-else class="note">须为成年在册妃嫔，宠爱达到 500，并备齐册封礼。御批后迁入中宫。</p>
+        <p v-if="sealHeld" class="note">现任皇后 {{ currentQueen.holder }} 尚持册宝，须先收回诏册与宝印，方可改立新后。
+          <button type="button" class="fbtn sub" @click="collectFirst">前往收回册宝</button>
+          <button type="button" class="inline-link" @click="summon(currentQueen)">查看现任皇后</button>
+        </p>
+        <p v-else-if="!lihouTarget" class="note">须为成年在册妃嫔，宠爱达到 500，并备齐册封礼。御批后迁入中宫。</p>
       </DirectAction>
 
       <!-- 废后二级界面（真写档）：选后 → 朱批落 weifen=11 -->
@@ -126,10 +132,15 @@
           : '奉还后宠爱加 50、额外势力加 25。' }}</p>
       </DirectAction>
       <p v-if="loadError" class="empty" role="alert">{{ loadError }} <button class="fbtn" @click="reloadCast">重新传取名册</button></p>
+      <details v-if="identityReport.length" class="tip" open>
+        <summary>改立前后 · 宗室身份</summary>
+        <p v-for="row in identityReport" :key="row.编号">{{ row.姓名 }} · {{ row.编号 }}　{{ row.原身份 }} → {{ row.现身份 }} · {{ row.说明 }}</p>
+      </details>
+      <p v-if="returnMessage" class="tip" role="status">{{ returnMessage }}</p>
       <div class="cast">
         <TransitionGroup name="resident" tag="div" class="resident-grid">
         <article v-for="c in displayedCast" :key="c.id" class="seat" :class="{ picked: picked && picked.id === c.id }">
-          <button class="summon-seat" :aria-label="`${showRank ? '选定' : '召见'}${c.holder}，${c.名号}`" @click="clickConsort(c)">
+          <button :id="`harem-person-${c.id}`" class="summon-seat" :aria-label="`${showRank ? '选定' : '召见'}${c.holder}，${c.名号}`" @click="clickConsort(c)">
             <Portrait :candidates="candidatesOf(c)" :name="c.holder" />
             <span class="name">{{ c.holder }}</span>
             <span class="rank">{{ c.名号 }}</span>
@@ -137,6 +148,7 @@
             <span v-if="c.holds_queen_seal" class="seal-badge">掌皇后册宝</span>
           </button>
           <small v-if="c.profile?.state?.length" class="condition">{{ c.profile.state.join(' · ') }}</small>
+          <small v-if="c.pregnancy > 0" class="condition">有孕 · 距临盆 {{ c.pregnancy }} 月</small>
           <button class="lxbtn" :disabled="!c.can_companion" :title="c.companion_reason || '拟办侍寝'" @click="linxingGo(c, $event)">{{ c.can_companion ? '临幸' : '暂不翻牌' }}</button>
         </article>
         </TransitionGroup>
@@ -149,8 +161,8 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import MemorialDesk from '../components/MemorialDesk.vue'
 import EmperorStats from '../components/EmperorStats.vue'
 import Portrait from '../components/Portrait.vue'
@@ -159,6 +171,7 @@ import DirectAction from '../components/DirectAction.vue'
 import { useGameSession } from '../game-session'
 
 const router = useRouter()
+const route = useRoute()
 const game = useGameSession()
 const cast = ref([])
 const palaces = ref([])
@@ -184,7 +197,7 @@ const roomOptions = computed(() => [
     : [])
 ])
 const displayedCast = computed(() => selectedPalace.value ? selectedResidents.value : cast.value)
-const eligibleQueens = computed(() => cast.value.filter(c => c.id && c.queen_eligible))
+const eligibleQueens = computed(() => cast.value.filter(c => c.id && (c.queen_eligible || c.queen_needs_seal)))
 const queenFee = computed(() => Number(cast.value.find(c => c.queen_fee != null)?.queen_fee ?? 0))
 // 翻牌（绿头牌随机召幸）+ 晋封/降位（直办真写档：二级界面选位分→校验→朱批落档）
 const showRank = ref(false)
@@ -206,7 +219,7 @@ const _lihouFlag = ref(false)
 const feihouTarget = ref(null)
 const queens = computed(() => cast.value.filter(c => c.id && c.is_queen))
 const deposeQueens = computed(() => queens.value.filter(c => c.feihou_eligible))
-const currentQueen = computed(() => queens.value[0] || null)
+const currentQueen = computed(() => queens.value.find(c => c.holds_queen_seal) || queens.value[0] || null)
 const sealHeld = computed(() => queens.value.some(c => c.holds_queen_seal))
 const sealTarget = ref(null)
 const sealOpen = computed({
@@ -215,7 +228,11 @@ const sealOpen = computed({
 })
 const feihouOpen = computed({ get:()=>_feihouFlag.value, set:v=>{ _feihouFlag.value=v; if(!v) feihouTarget.value=null } })
 const _feihouFlag = ref(false)
-const buildLihou = () => lihouTarget.value ? { action:'lihou', agent:'taijian', target_role:lihouTarget.value.id, target_name:lihouTarget.value.holder, rationale:'册立 ' + lihouTarget.value.holder + ' 为皇后' } : null
+const buildLihou = () => {
+  if (sealHeld.value) throw Error('请先收回现任皇后的册宝。')
+  const c = lihouTarget.value
+  return c?.queen_eligible ? { action:'lihou', agent:'taijian', target_role:c.id, target_name:c.holder, rationale:'册立 ' + c.holder + ' 为皇后' } : null
+}
 const buildFeihou = () => feihouTarget.value ? { action:'feihou', agent:'taijian', target_role:feihouTarget.value.id, target_name:feihouTarget.value.holder, rationale:'废 ' + feihouTarget.value.holder + ' 皇后之位' } : null
 function openSeal(queen) {
   sealTarget.value = queen
@@ -226,7 +243,38 @@ const buildSealIntent = () => sealTarget.value ? {
   op: sealTarget.value.holds_queen_seal ? 'collect' : 'restore',
   rationale: (sealTarget.value.holds_queen_seal ? '收回 ' : '奉还 ') + sealTarget.value.holder + ' 的皇后册宝'
 } : null
-function onHouSettled(ev){ if(ev&&ev.op==='approve') reloadCast() }
+const identityReport = ref([]), returnMessage = ref('')
+let resume = null
+let restoringRoom = true
+async function collectFirst() {
+  const candidate = lihouTarget.value, queen = currentQueen.value, slot = game.active
+  resume = candidate ? { slot, id: candidate.id, name: candidate.holder, queen: queen.id } : null
+  lihouOpen.value = false
+  await nextTick()
+  if (!disposed && slot === game.active && currentQueen.value?.id === queen.id && sealHeld.value) openSeal(queen)
+}
+function onHouSettled(ev) {
+  if (ev?.op !== 'approve') return
+  const record = ev.resp?.applied?.[0]?.结算
+  if (record?.宗室身份) identityReport.value = record.宗室身份
+  if (resume && record?.册宝 === '收回' && record.皇后 === currentQueen.value?.holder) resume.approved = true
+  reloadCast()
+}
+watch(sealOpen, async open => {
+  if (open || !resume) return
+  const saved = resume
+  resume = null
+  if (!saved.approved || saved.slot !== game.active) return
+  await reloadCast()
+  if (disposed || saved.slot !== game.active) return
+  const candidate = cast.value.find(c => c.id === saved.id && c.holder === saved.name)
+  if (loadError.value || !candidate?.queen_eligible || currentQueen.value?.id !== saved.queen || sealHeld.value) {
+    returnMessage.value = candidate?.queen_reason || '名册有变，请重新核对立后人选。'
+    return
+  }
+  returnMessage.value = ''
+  lihouTarget.value = candidate
+})
 // 临幸按原版数值结算，同一人物的月闸由后端校验。
 const linxingTarget = ref(null)
 const linxingOpen = computed({
@@ -337,11 +385,13 @@ function candidatesOf(c) {
   return portraitCandidates(c.id, c.portrait)
 }
 function summon(c) {
-  if (c.id) router.push({ path: '/chat/role:' + c.id, query: { from: 'harem' } })
+  if (c.id) router.push({ path: '/chat/role:' + c.id, query: {
+    from: 'harem', room: selectedPalace.value?.id, person: c.id, slot: game.active,
+  } })
 }
 // 金龙殿与慈宁宫入口只召司礼监传口谕，明确区别于实际场景移驾。
 function decreeToAttendant(say) {
-  router.push({ path: '/chat/taijian', query: { from: 'harem', say } })
+  router.push({ path: '/chat/taijian', query: { from: 'harem', slot: game.active, say } })
 }
 
 async function reloadCast() {
@@ -356,16 +406,31 @@ async function reloadCast() {
     ranks.value = d.ranks || []
     if (selectedPalace.value) selectedPalace.value = roomOptions.value.find(room => room.id === selectedPalace.value.id) || null
     if (picked.value) picked.value = cast.value.find(c => c.id === picked.value.id) || null
-    if (sealTarget.value) sealTarget.value = cast.value.find(c => c.id === sealTarget.value.id) || null
-    if (lihouTarget.value) lihouTarget.value = cast.value.find(c => c.id === lihouTarget.value.id) || null
+    if (lihouTarget.value) lihouTarget.value = cast.value.find(c => c.id === lihouTarget.value.id && c.holder === lihouTarget.value.holder) || null
     if (feihouTarget.value) feihouTarget.value = cast.value.find(c => c.id === feihouTarget.value.id) || null
+    if (restoringRoom && route.query.slot === game.active && route.query.person) {
+      const person = cast.value.find(c => String(c.id) === route.query.person)
+      if (person && route.query.room != null) {
+        selectedPalace.value = roomOptions.value.find(r => r.unassigned ? !assignedPalaceIds.value.has(person.gongdian) : r.id === person.gongdian) || null
+      }
+      await nextTick()
+      if (person && request === castRequest) document.getElementById('harem-person-' + person.id)?.focus()
+    }
+    restoringRoom = false
   } catch (e) {
     if (!disposed && request === castRequest) loadError.value = '宫籍暂未送达：' + e.message
   }
   if (!disposed && request === castRequest) loaded.value = true
 }
 watch(() => [game.active, game.activeSave?.rev], ([slot], [previousSlot]) => {
-  if (slot !== previousSlot) { cast.value = []; picked.value = null; selectedPalace.value = null; loaded.value = false }
+  if (slot !== previousSlot) {
+    restoringRoom = false
+    resume = null
+    returnMessage.value = ''
+    identityReport.value = []
+    sealOpen.value = lihouOpen.value = feihouOpen.value = false
+    cast.value = []; picked.value = null; selectedPalace.value = null; loaded.value = false
+  }
   reloadCast()
 })
 onMounted(reloadCast)
@@ -402,6 +467,7 @@ onBeforeUnmount(() => { disposed = true; castRequest++ })
 .room-btn small { color: #dcc389; }
 .room-btn.active { outline: 1px solid var(--jin); color: #fff2cf; }
 .room-summary { margin: -.3rem 0 .7rem; color: #dcc389; font-size: .8rem; }
+.inline-link { min-height:44px; margin-left:.4rem; padding:.25rem .6rem; color:var(--jin); background:transparent; border:1px solid #c9a45c66; }
  .decree-hint { color: #ead6ae; font-size: .76rem; letter-spacing: .06em;
   text-shadow: 0 1px 4px #000; padding: .2rem .15rem; }
 .resident-enter-active, .resident-leave-active, .resident-move { transition: opacity .25s ease, transform .3s ease; }

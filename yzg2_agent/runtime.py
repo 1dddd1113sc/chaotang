@@ -43,7 +43,7 @@ import agents              # noqa: E402  视图切片
 import actions             # noqa: E402  权限守门
 import world_edit          # noqa: E402  意图落档
 
-from .llm import LLMClient, LLMError   # noqa: E402
+from .llm import LLMClient, LLMError, response_mode   # noqa: E402
 from .guard import Guard, Blocked      # noqa: E402
 from .semantic import semantic_state, describe as semantic_describe   # noqa: E402
 from .toolcall import run_with_tools   # noqa: E402
@@ -154,6 +154,11 @@ class Agent:
         self.history: list[dict[str, str]] = []
         # 由 API 按当前真人身份核定，取值为 chuxiu / harem / city / study。
         self.audience_scene: str | None = None
+        self.expected_person_id = None
+        self.expected_revision = None
+        self.expected_slot = None
+        self.person_changed = False
+        self._read_only_turn = False
         self.approval_ui = "legacy"
         # 今日事由（plotevent 的 encounter 会填；None = 无特定差事）
         self.scene_task: str | None = None
@@ -216,8 +221,12 @@ class Agent:
         self._context_key = context_key
         self._memory_role = person_key
         self._history_scope = history_store.save_scope(deep, source)
-        self._turn_context = {"slot": self._history_scope, "deep": deep,
+        self._turn_context = {"slot": self._history_scope, "deep": deep, "source": src,
                               "holder": dict(holder) if holder else None}
+        if self.expected_revision is not None:
+            self._turn_context["expected_rev"] = self.expected_revision
+        if self.expected_slot is not None:
+            self._turn_context["expected_slot"] = self.expected_slot
         self.guard.set_address(*self._address())
         if not self._custom_tools:
             from .tools import build_tools, build_quota_tool, build_action_tool
@@ -470,6 +479,18 @@ class Agent:
 
         mode = self.config.get("记忆模式", "注入")
         sys_parts = [self._persona(holder), self._action_protocol(deep)]
+        if getattr(self.llm, "mode", None) != "rule":
+            from .llm import _military_brief, _zongren_answer, _zongren_clarification
+            brief = _military_brief(user_text or "", self.role_id, deep)
+            if brief:
+                sys_parts.append("【本轮军费账】" + brief[0] + "请按此账陈明依据、建议和风险。"
+                                 "所缺数字须明言未载。可从本职考虑这一建议。" + brief[1])
+            if self.role_id == "shiguan" and any(term in (user_text or "") for term in
+                                                ("立储", "储君", "太子", "师傅", "老师", "师承")):
+                record = (_zongren_clarification(user_text, deep)
+                          or _zongren_answer(user_text, deep, lambda: deep))
+                if record:
+                    sys_parts.append("【本轮宗人府核对】" + record + "若旧问答与名册不符，按本轮名册呈报。")
         scene = getattr(self, "audience_scene", None)
         from .llm import _palace_facts
         palace = _palace_facts(holder, deep)
@@ -487,7 +508,7 @@ class Agent:
                 "此刻你在内廷与皇帝相见，已列后宫宫籍，按本轮位分与本人称谓答话。"
                 "亲疏取决于当前关系实值和已有相处记忆，册封、赏赐与去向须候御批执行。"
             )
-        elif scene == "city" and holder.get("type") == 8 and holder.get("from") == 42:
+        elif scene == "city" and holder and holder.get("type") == 8 and holder.get("from") == 42:
             sys_parts.append(
                 "【本次召见场合】\n"
                 f"此刻你在京城驿馆与陛下相见，姓名为{holder['name']}。"
@@ -510,6 +531,15 @@ class Agent:
                   "候见印象记录本届殿选中的举止，可承接陛下对此的追问，按本人性情回应。"
                   "再次召见时可回忆这段印象，勿将它说成又发生了一次或扩写出未记载的遭遇。"
             )
+        from .person_brief import personal_facts, office_brief
+        if holder and scene in ('zongren', 'city'):
+            details = personal_facts(holder, deep)
+            sys_parts.append('【本轮本人名籍】' + json.dumps(details, ensure_ascii=False)
+                             + '。office 是身份，teacher 是现任师傅，training 是培养值，intro 是简介，duty 是当前差事。'
+                               '只从本人立场回答。不得杜撰名籍缺项、考试成绩或朝中机密。')
+        report = office_brief(user_text or '', self.role_id, deep)
+        if report:
+            sys_parts.append('【本轮查证】' + report + '本次仅垂询，按实数回答，不拟办。')
         # 本次事由（plotevent 触发个体 encounter 时由 API 塞进来）：
         # 让这个人带着自己的差事/心事来奏对，而不是空手站着聊天。
         task = getattr(self, "scene_task", None)
@@ -522,7 +552,7 @@ class Agent:
                 "- 事由与你的人设/动机冲突时，按你自己的性情化解，可隐瞒、可试探、可申辩。\n"
                 "- 不得编造与事由无关的军国大数；数字仍须取数核实。"
             )
-        if self.use_tools and self.tools:
+        if self.use_tools and self.tools and not getattr(self, "_read_only_turn", False):
             # ⚠️ 称谓不可硬编码「陛下」：太后尊称皇帝、宗室称父皇。
             # 实测真模型下太后/宫女/武林仍被这段规矩引向「户部账册」，
             # 与 persona 的自称（哀家/奴婢/在下）打架。取当前角色的尊称。
@@ -540,13 +570,14 @@ class Agent:
             if self.role_id == "shiguan":
                 sys_parts.append(
                     "【宗室教养查录】\n"
-                    "皇嗣年龄、培养、师承及择师立储资格须先调 query_zongren。"
+                    "皇嗣年龄、培养、师承、择师立储资格与当前礼单须先调 query_zongren。"
                     "工具所列皇嗣及师傅已据本轮存档核实，可直接据其姓名与id呈报。"
                     "缺少培养记录须说未载，现任师傅与可聘师傅须按工具回执区分。"
-                    "延师与立储均先用 check_action 预检，呈具体拟案候御批，"
-                    "办结以御批回执和下次取数为凭。"
-                    "月结仅提供已接入的生辰增龄与常规培养，"
-                    "抓周、加冠、婚封、技能和具体课堂见闻须有实际记录才可引用。"
+                    "同名请陛下到宗人府核对本人。询问、否定、假设、指代不清或多项口谕均不拟案。"
+                    "仅凭本轮明确全名与单项选择的口谕呈案。礼仪格式为「为姓名办理礼名，所选一项」，"
+                    "royal_rite 的 op 与 choice 必须对应本人礼单 events 的事项与选项键。"
+                    "延师、立储与礼仪均先用 check_action 预检，呈具体拟案候御批。"
+                    "办结以御批回执和当前记录为凭，礼单中的待办事项不能当作已经发生。"
                 )
         # 记忆模式：工具/混合 → 交代「回忆」工具的用法
         if self.use_tools and mode in ("工具", "混合"):
@@ -593,7 +624,8 @@ class Agent:
         if self.semantic:
             sys_parts.append(semantic_describe())
         if mem:
-            sys_parts.append("你的记忆：\n" + json.dumps(mem, ensure_ascii=False))
+            sys_parts.append("你的记忆：\n" + json.dumps(mem, ensure_ascii=False)
+                             + "\n旧对话只记当时所言，任免与师承请以本轮名册为准。")
         if not deep:
             sys_parts.append("（尚无国情数据，请以寒暄与请示为主）")
 
@@ -625,17 +657,89 @@ class Agent:
 
     # ---------- 6. 行动 ----------
 
-    def _stage(self, intents: list) -> tuple[list, list]:
+    @staticmethod
+    def _historian_response(question, deep, reply, intents):
+        """模型不能把问话改成口谕，也不能替陛下改人、改选项或加拟第二折。"""
+        from .llm import _zongren_clarification, _zongren_order
+
+        clarification = _zongren_clarification(question, deep)
+        if clarification:
+            return clarification, []
+        if not intents:
+            return reply, []
+        order = _zongren_order(question, deep)
+        item = intents[0] if isinstance(intents, list) and len(intents) == 1 else None
+        if not order or not isinstance(item, dict):
+            return "臣未呈案。请明示名册中的全名与单项办理选择，宗室礼仪可先查本人礼单。", []
+        for key in ("action", "target_role", "teacher", "op", "choice", "title", "wedding"):
+            if type(item.get(key)) is not type(order.get(key)) or item.get(key) != order.get(key):
+                return "拟案人选或事项与本轮口谕不符，臣未呈案，请重新核定。", []
+        # 模型若附带旧绑定、姓名等，先按本轮快照核验，再交御案重新核验当前档。
+        checked = dict(item, agent="shiguan")
+        ok, reason = actions.validate(checked, deep)
+        if not ok:
+            return str(reason), []
+        if order["action"] == "royal_rite":
+            reply = f"臣拟请{checked['御批指引']}，候陛下朱批。"
+        elif order["action"] == "lichu":
+            reply = f"臣拟请立{checked['target_name']}为太子，候陛下朱批。"
+        elif order["action"] == "zeshi":
+            reply = f"臣拟请延请{checked['teacher_name']}教导{checked['target_name']}，候陛下朱批。"
+        return reply, [order]
+
+    def _pending_retry(self, intent, context):
+        """断线后重发同一拟案，找回当前档中原封未批的一折。"""
+        import save_store as ss
+        from .api import _staged_rows, _intent_payload
+
+        slot = self._history_scope
+        if not context or slot != (ss.active_slot() or ss.DEFAULT_SLOT):
+            return None
+        doc = ss.load(slot)
+        if not doc or context.get("source") != f"save_store:{slot}@rev{doc.get('rev')}":
+            return None
+        rows = _staged_rows()
+        if not rows:
+            return None
+        state = context["deep"]
+        candidate = dict(intent)
+        valid, _ = actions.validate(candidate, state)
+        if not valid:
+            return None
+        signature = actions.proposer_signature(candidate["agent"], state)
+        for _, pending in rows:
+            if pending.get("slot") != slot:
+                continue
+            for saved in pending.get("intents") or [pending.get("intent")]:
+                if (isinstance(saved, dict) and saved.get("_approval_id")
+                        and saved.get("_approval_epoch") == doc.get("approval_epoch")
+                        and saved.get("_proposer") == signature
+                        and _intent_payload(saved) == _intent_payload(candidate)
+                        and pending.get("raw") == json.dumps(doc["arch"], ensure_ascii=False)):
+                    return saved
+        return None
+
+    def _stage(self, intents: list, cancelled=None) -> tuple[list, list]:
         """以权威档校验并呈御案；只有御批执行层可以改正式存档。"""
-        from .api import _stage_direct
+        from .api import _stage_direct, _approval_lock
         staged, rejected = [], []
         for item in intents if isinstance(intents, list) else []:
             if not isinstance(item, dict):
                 continue
             intent = dict(item, agent=self.role_id)
             context = getattr(self, "_turn_context", None)
-            result = _stage_direct({"agent": self.role_id, "intent": intent,
-                                    "slot": self._history_scope}, context=context)
+            with _approval_lock:
+                if cancelled and cancelled():
+                    break
+                existing = self._pending_retry(intent, context)
+                if existing:
+                    if existing not in staged:
+                        staged.append(existing)
+                    continue
+                if cancelled and cancelled():
+                    break
+                result = _stage_direct({"agent": self.role_id, "intent": intent,
+                                        "slot": self._history_scope}, context=context)
             if result.get("ok"):
                 staged.extend(result.get("intents") or [])
             else:
@@ -645,26 +749,49 @@ class Agent:
     # ---------- 主循环 ----------
 
     def chat(self, user_text: str, remember: bool = True,
-             on_event=None) -> AgentResponse:
+             on_event=None, cancelled=None) -> AgentResponse:
         """一轮对话。
 
         on_event：可选流式回调（HTTP 层用）。传入则走真流式，
         实时回报 {"type":"delta"|"tool"|"reset"}，详见 toolcall.run_with_tools。
+        cancelled 是可选的停止信号查询函数。停止后不另行拟案或写入对话史。
         """
         t0 = time.time()
-        meta: dict[str, Any] = {"role_id": self.role_id,
+        meta: dict[str, Any] = {"role_id": self.role_id, "mode": getattr(self.llm, "mode", ""),
                                 "名号": self.spec.get("名号")}
+
+        def stopped():
+            return AgentResponse(ok=False, error="已停止生成，口谕可重试",
+                                 meta={**meta, "cancelled": True, "ms": round((time.time() - t0) * 1000)})
+
+        if cancelled and cancelled():
+            if self.person_changed:
+                return AgentResponse(ok=False, error="召见的人物或职务已变更，请重新读取人物资料。",
+                                     meta={**meta, "person_changed": True})
+            return stopped()
 
         deep, src = make_brief.deep_state()
         if deep is None:
             deep = {}
         meta["数据源"] = src
+        self.person_changed = False
+        # 首次召见还没有历史会话，必须核对这一轮实际读取的底档。
+        if self.expected_slot or self.expected_revision is not None:
+            from .history_store import save_scope
+            rev = re.search(r"@rev([0-9]+)$", str(src))
+            if ((self.expected_slot and save_scope(deep, src) != self.expected_slot)
+                    or (self.expected_revision is not None
+                        and (not rev or int(rev[1]) != self.expected_revision))):
+                self.person_changed = True
+                return AgentResponse(ok=False, error="存档已更新，请重读人物后再传旨。",
+                                     meta={**meta, "person_changed": True})
 
         # 生命周期短路：空缺/亡故不调 LLM
         if self.persona is not None:
             # 动态角色绑的是「人」：档中查无此人（亡故/离场）即短路
             holder = self.persona.find_holder(deep)
             if holder is None:
+                self._sync_context(deep, None, src)
                 不在话术 = (f"「{self.persona.role_name}」已不在朝中"
                           f"（或已亡故、或已离场），无从奏对。")
                 if remember:
@@ -677,6 +804,7 @@ class Agent:
             office = agents.office_of(self.role_id)
             if office is not None and not agents.holder_of(
                     deep, office, agents.role_type_of(self.role_id)):
+                self._sync_context(deep, None, src)
                 空缺话术 = f"「{self.spec['名号']}」之位现正空悬（其人已被罢免或尚未任命），臣无从奏对。"
                 if remember:
                     self.history.append({"role": "user", "content": user_text})
@@ -685,6 +813,15 @@ class Agent:
 
             holder = agents.holder_of(deep, office, agents.role_type_of(self.role_id)) if office else None
 
+        expected = self.expected_person_id
+        if expected is not None:
+            from .persona import _role_id
+            actual = (holder or {}).get("id")
+            if _role_id(actual) != _role_id(expected):
+                self.person_changed = True
+                self._sync_context(deep, holder, src)
+                return AgentResponse(ok=False, error="召见的人物或职务已变更，请重新读取人物资料。",
+                                     meta={**meta, "person_changed": True})
         self._sync_context(deep, holder, src)
         if self.persona is not None and holder and holder.get("type") in (2, 4, 10):
             expected_scene = "chuxiu" if holder["type"] == 10 else "harem"
@@ -693,6 +830,10 @@ class Agent:
         if (self.persona is not None and holder and holder.get("type") == 8
                 and holder.get("from") == 42 and self.audience_scene == "city"):
             self._turn_context["palace_audience"] = "city"
+        if self.persona is not None and holder and self.audience_scene == "zongren":
+            import actions as royal_actions
+            if any(r["id"] == holder["id"] for r in royal_actions.zongren_children(deep)):
+                self._turn_context["palace_audience"] = "zongren"
         meta["名号"] = self.spec.get("名号")
         if self.persona is not None:
             meta["persona"] = self.persona.to_dict()
@@ -715,8 +856,38 @@ class Agent:
                 guard={"passed": True, "stage": "pre", "reason": blocked.reason,
                        "flags": [], "rewritten": True}, meta=meta)
 
-        # 3+4. 组装 + 调用
-        messages = self._build_messages(user_text, deep, holder)
+        # 3+4. 组装 + 调用。人物快捷问答走只读路径，明确口谕仍交模型拟办。
+        from .person_brief import personal_answer, office_brief, question_kind
+        venue = getattr(self, "audience_scene", None)
+        self._read_only_turn = False
+        query_kind = question_kind(user_text or "", self.role_id, holder, deep, venue)
+        verified = ""
+        if query_kind == 'personal':
+            kind = (holder or {}).get('type')
+            from .person_brief import ROYAL
+            person_venue = ('zongren' if kind in ROYAL
+                            else 'city' if kind == 8 and holder.get('from') == 42 else venue)
+            read_only_answer = personal_answer(user_text or "", holder, deep, person_venue,
+                                               self._address()[0])
+        elif query_kind == 'palace':
+            from .llm import _palace_answer
+            read_only_answer = _palace_answer(holder, deep, user_text or '')
+        elif query_kind == 'office':
+            read_only_answer = office_brief(user_text or "", self.role_id, deep)
+        elif query_kind == 'historian':
+            from .llm import _zongren_answer
+            read_only_answer = _zongren_answer(user_text or "", deep, lambda: deep)
+        else:
+            read_only_answer = ''
+        if self.role_id == "shiguan":
+            from .tools import verify_heir_question
+            verified = verify_heir_question(user_text or "", deep)
+        read_only = bool(read_only_answer)
+        self._read_only_turn = read_only
+        if verified and not read_only:
+            self._turn_observation = perception_mod.observation(deep, holder)
+        elif not read_only:
+            messages = self._build_messages(user_text, deep, holder)
         t_llm = time.time()
         tool_calls = []
         # 记忆模式：混合/工具 → 挂 recall_memory 工具
@@ -726,31 +897,53 @@ class Agent:
         from .llm import local_audience
         binding = local_audience.set((self.role_id, holder, deep, self._turn_context.get("palace_audience")))
         try:
-            if self.use_tools and _tools:
+            if read_only:
+                content = read_only_answer
+                in_tok = out_tok = rounds = 0
+                meta["mode"] = "rule"
+                meta["read_only"] = True
+                self._turn_observation = perception_mod.observation(deep, holder)
+            elif verified:
+                content = verified
+                in_tok = out_tok = rounds = 0
+                meta["mode"] = "rule"
+            elif self.use_tools and _tools:
                 # 工具通道：关键事实由模型主动检索（文献：MRKL/Grounding）
                 run = run_with_tools(self.llm, messages, _tools,
                                      max_rounds=6, temperature=0.7,
-                                     on_event=on_event)
+                                     on_event=on_event, cancelled=cancelled)
+                if self.person_changed:
+                    return AgentResponse(ok=False, error="召见的人物或职务已变更，请重新读取人物资料。",
+                                         meta={**meta, "person_changed": True})
                 if getattr(run, "error", ""):
                     raise LLMError(run.error)
                 content = run.text
+                meta["mode"] = run.mode
                 tool_calls = run.tool_calls
                 in_tok, out_tok = run.prompt_tokens, run.completion_tokens
                 rounds = run.rounds
             else:
                 res = self.llm.chat(messages)
                 content = res.text
+                meta["mode"] = response_mode(self.llm, res)
                 in_tok, out_tok = res.prompt_tokens, res.completion_tokens
                 rounds = 1
-        except LLMError as e:
-            return AgentResponse(ok=False, error=f"LLM 调用失败：{e}",
+            if not (content or "").strip():
+                raise LLMError("未收到完整回复，请重试")
+        except (LLMError, TimeoutError, ConnectionError) as e:
+            if self.person_changed:
+                return AgentResponse(ok=False, error="召见的人物或职务已变更，请重新读取人物资料。",
+                                     meta={**meta, "person_changed": True})
+            if cancelled and cancelled():
+                return stopped()
+            return AgentResponse(ok=False, error=f"LLM 调用失败：{e or type(e).__name__}",
                                  meta={**meta, "ms": round((time.time() - t0) * 1000)})
         finally:
             local_audience.reset(binding)
         llm_ms = round((time.time() - t_llm) * 1000)
 
         # 5. 解析
-        reply, intents = self._parse(content)
+        reply, intents = (content, []) if read_only else self._parse(content)
 
         # === 防线 3+4：输出检测与改写（命中则替换为角色话术）===
         reply, guard_report = self.guard.post_check(reply, role=self.spec.get("名号", "臣"))
@@ -766,8 +959,22 @@ class Agent:
             if _md_cut:
                 guard_report["markdown_stripped"] = True
 
-        # 6. 行动
-        staged, rejected = self._stage(intents)
+        # 6. 行动。只读答复终局丢弃任何意图，手动传旨仍走原有校验和御批。
+        if read_only:
+            intents = []
+        if self.role_id == "shiguan" and not verified and not read_only and not guard_report.get("rewritten"):
+            reply, intents = self._historian_response((user_text or "").strip(), deep, reply, intents)
+        if cancelled and cancelled():
+            return stopped()
+        if cancelled is None:
+            staged, rejected = self._stage(intents)
+        else:
+            staged, rejected = self._stage(intents, cancelled=cancelled)
+        if cancelled and cancelled():
+            if self.person_changed:
+                return AgentResponse(ok=False, error="召见的人物或职务已变更，请重新读取人物资料。",
+                                     meta={**meta, "person_changed": True})
+            return stopped()
 
         # 7. 组装返回
         meta.update({
@@ -784,7 +991,7 @@ class Agent:
             if getattr(self, "approval_ui", "legacy") == "scene":
                 reply += "\n（拟案已呈待御批，候陛下御笔准驳。）"
             else:
-                reply += "\n（拟案已呈待御批，候陛下御笔准驳。）"
+                reply += "\n（已拟动作暂存，待陛下御笔：http://127.0.0.1:8439/game/world_write.html）"
         for n in rejected:
             reply += f"\n（驳回：{n['intent'].get('action')} — {n['reason']}）"
 

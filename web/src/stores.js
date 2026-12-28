@@ -6,6 +6,7 @@ import { chatStream, stageSettle } from './api.js'
 // 保证浏览器开发模式与生产模式都能从 cancel 找到同一请求。
 const activeRuns = new WeakMap()
 const activeSettlements = new WeakMap()
+export const COURT_DRAFT_PREFIX = 'yzg2_court_draft_v2:'
 const DRAFT_KEY = 'yzg2-chat-drafts-v2'
 const AUDIENCE_KEY = 'yzg2-chat-audiences-v1'
 function newAudienceId() {
@@ -23,10 +24,15 @@ function readDrafts() {
     return drafts && typeof drafts === 'object' && !Array.isArray(drafts) ? drafts : {}
   } catch { return {} }
 }
-function draftKey(slot, role) { return JSON.stringify([String(slot || ''), String(role || '')]) }
+function draftKey(slot, role, personId) {
+  const parts = [String(slot || ''), String(role || '')]
+  // 编号入口本身已绑定真人，沿用旧草稿。官职、姓名则须区分每次实际召见的人。
+  if (personId != null && !/^(?:role:)?[0-9]+$/.test(role)) parts.push(String(personId))
+  return JSON.stringify(parts)
+}
 function freshConversation() {
   return {
-    roleRef: '', slot: '', name: '', title: '', scene: 'court',
+    roleRef: '', personId: null, slot: '', name: '', title: '', scene: 'court',
     status: 'idle', phase: 'idle', toolNote: '',
     lines: [], current: '', staged: [], rejected: [],
     guardNote: '', refusedText: '', errorText: '', statusNote: '',
@@ -50,7 +56,7 @@ export const useChatStore = defineStore('chat', {
     setDraft(text) {
       this.draft = String(text ?? '')
       if (!this.roleRef) return
-      this.drafts[draftKey(this.slot, this.roleRef)] = this.draft
+      this.drafts[draftKey(this.slot, this.roleRef, this.personId)] = this.draft
       try { sessionStorage.setItem(DRAFT_KEY, JSON.stringify(this.drafts)) } catch { /* 内存草稿继续可用 */ }
     },
     finishCurrent() {
@@ -73,17 +79,22 @@ export const useChatStore = defineStore('chat', {
     },
     persistAudience() {
       if (!this.roleRef) return
-      this.audiences[draftKey(this.slot, this.roleRef)] = { id: this.audienceId, receipt: this.audience ? { ...this.audience } : null }
+      this.audiences[draftKey(this.slot, this.roleRef, this.personId)] = { id: this.audienceId, receipt: this.audience ? { ...this.audience } : null }
       try { sessionStorage.setItem(AUDIENCE_KEY, JSON.stringify(this.audiences)) } catch { /* 本场回执仍留在内存 */ }
     },
-    resetForRole(roleRef, slot = this.slot) {
+    resetForRole(roleRef, slot = this.slot, personId = null) {
       this.cancel()
       this.setDraft(this.draft)
       this.persistAudience()
-      const key = draftKey(slot, roleRef)
+      const key = draftKey(slot, roleRef, personId)
       const draft = this.drafts[key] || ''
-      const saved = this.audiences[key]
-      this.$patch({ ...freshConversation(), roleRef, slot: String(slot || ''), draft,
+      let saved = this.audiences[key]
+      const legacy = draftKey(slot, roleRef)
+      if (!saved && legacy !== key && this.audiences[legacy]?.receipt?.role === 'role:' + personId) {
+        saved = this.audiences[legacy]
+        delete this.audiences[legacy]
+      }
+      this.$patch({ ...freshConversation(), roleRef, personId, slot: String(slot || ''), draft,
         audienceId: saved?.id || newAudienceId(), audience: saved?.receipt ? { ...saved.receipt } : null })
       this.persistAudience()
     },
@@ -106,7 +117,7 @@ export const useChatStore = defineStore('chat', {
       const pending = activeSettlements.get(state)
       if (pending) return pending
       const id = this.audienceId
-      const key = draftKey(this.slot, this.roleRef)
+      const key = draftKey(this.slot, this.roleRef, this.personId)
       const current = () => this.audienceId === id && this.audience?.ticket === receipt.ticket
       this.settlementBusy = true
       this.settlementError = ''
@@ -144,6 +155,16 @@ export const useChatStore = defineStore('chat', {
     /** 今日事由（encounter 召对注入）：随下一条口谕带上，一次性。 */
     setTask(text) { this.task = String(text || '') },
     clearDraftsForSlot(slot) {
+      // 新朝可以复用旧档位和人物编号，朝堂与单人召对一起清理。
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const key = sessionStorage.key(i)
+          if (key?.startsWith(COURT_DRAFT_PREFIX)) {
+            const prefix = COURT_DRAFT_PREFIX + '[' + JSON.stringify(String(slot || '')) + ','
+            if (key.startsWith(prefix)) sessionStorage.removeItem(key)
+          }
+        }
+      } catch { /* 浏览器可能禁用会话存储 */ }
       for (const key of Object.keys(this.drafts)) {
         try { if (JSON.parse(key)[0] === String(slot || '')) delete this.drafts[key] } catch { /* 略过无效旧项 */ }
       }
@@ -161,11 +182,11 @@ export const useChatStore = defineStore('chat', {
         sessionStorage.setItem(AUDIENCE_KEY, JSON.stringify(this.audiences))
       } catch { /* 内存草稿与回执继续可用 */ }
     },
-    async speak(value) {
+    async speak(value, expectedRev) {
       const text = String(value ?? '').trim()
       if (!text || !this.roleRef || this.isBusy || this.settlementBusy) return { ok: false }
       this.finishCurrent()
-      const run = { controller: new AbortController(), roleRef: this.roleRef, slot: this.slot,
+      const run = { controller: new AbortController(), roleRef: this.roleRef, personId: this.personId, slot: this.slot,
         audienceId: this.audienceId, task: this.task, reply: '', guarded: false }
       activeRuns.set(toRaw(this.$state), run)
       const isCurrent = () => activeRuns.get(toRaw(this.$state)) === run && this.roleRef === run.roleRef && this.slot === run.slot && this.audienceId === run.audienceId
@@ -179,6 +200,7 @@ export const useChatStore = defineStore('chat', {
       this.staged = []
       this.rejected = []
       this.meta = null
+      this.mode = ''
       this.lastPrompt = text
       // 发送后直到收到 done 才清除草稿；失败或中止仍可直接编辑重试。
       if (!this.draft) this.setDraft(text)
@@ -187,6 +209,8 @@ export const useChatStore = defineStore('chat', {
       try {
         for await (const event of chatStream({
           role: run.roleRef,
+          expected_person_id: run.personId ?? undefined,
+          expected_rev: expectedRev ?? undefined,
           text,
           session_id: 'web-' + run.roleRef,
           slot: run.slot,
@@ -237,6 +261,7 @@ export const useChatStore = defineStore('chat', {
               break
             case 'refused':
               terminal = true
+              run.refusal = event.reason
               this.status = 'refused'
               this.phase = 'refused'
               this.refusedText = event.text || '本次未能奏对，请调整口谕后再传。'
@@ -251,11 +276,13 @@ export const useChatStore = defineStore('chat', {
               this.status = 'done'
               this.phase = this.staged.length ? 'approval' : 'done'
               const receipt = event.meta?.audience
-              if (!run.guarded && !event.meta?.guard_rewritten && run.reply.trim() && receipt?.ticket && receipt?.role && String(receipt.slot || '') === run.slot) {
+              if (!run.guarded && !event.meta?.guard_rewritten && run.reply.trim() && receipt?.ticket && receipt?.role &&
+                  (run.personId == null || receipt.role === 'role:' + run.personId) && String(receipt.slot || '') === run.slot) {
                 this.audience = { ticket: receipt.ticket, role: receipt.role, slot: receipt.slot }
                 this.persistAudience()
               }
               if (this.draft.trim() === text) this.setDraft('')
+              if (run.task && this.task === run.task && run.reply.trim() && !run.guarded && !event.meta?.guard_rewritten) this.setTask('')
               break
             }
             case 'error':
@@ -287,7 +314,7 @@ export const useChatStore = defineStore('chat', {
           activeRuns.delete(toRaw(this.$state))
         }
       }
-      return { ok: terminal && this.status === 'done', cancelled: run.controller.signal.aborted }
+      return { ok: terminal && this.status === 'done', cancelled: run.controller.signal.aborted, reason: run.refusal }
     },
     retry() {
       return this.speak(this.lastPrompt)

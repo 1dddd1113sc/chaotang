@@ -1,10 +1,11 @@
 <template>
   <div class="scene-page zichen" :style="{ '--bg': `url('${sceneBg}')` }">
     <header class="topbar">
-      <router-link to="/palace" class="back">‹ 回紫禁城</router-link>
+      <router-link v-if="!finished" to="/palace" class="back">‹ 回紫禁城</router-link>
+      <router-link v-else to="/newgame" class="back">另开新局</router-link>
       <span class="title">紫宸殿 · 存档</span>
       <EmperorStats />
-      <MemorialDesk />
+      <MemorialDesk v-if="!finished" />
     </header>
     <!-- 存档面板：靠右浮动、可收缩。
          原先 .body 是整页滚动容器（max-height:100vh-4rem），四块卡片纵向铺满，
@@ -18,7 +19,7 @@
       <p class="tip">紫宸殿存档管理 —— 开国立号、读档（回退到某次朱批前）、档详情、操作日志；兼领宫禁安检与突发案。</p>
 
       <!-- 开国建号（原版建号流程：国号年号 → 姓氏身份 → 难度 → 确认 → 落档） -->
-      <div class="slot newgame-slot">
+      <div v-if="!finished" class="slot newgame-slot">
         <div class="slot-head"><span class="slot-name">开国 · 建号</span></div>
         <p class="slot-desc">另起一档：定国号年号、择难度（原版六档）、立姓氏字辈。新档以当前档为开局底盘。</p>
         <div class="btns">
@@ -26,70 +27,69 @@
         </div>
       </div>
 
-      <!-- 宫禁安检 / 突发案（原版口径：safeCheck>0 的 6 回合内提高叛变触发率；低忠诚且未安检时另有刺杀判定） -->
-      <div class="slot security">
+      <!-- 宫禁安检 / 突发案 -->
+      <div v-if="!finished" class="slot security">
         <div class="slot-head"><span class="slot-name">宫禁安检 · 突发案</span></div>
+        <p class="slot-desc" role="status">{{ security?.notice || '安检状态待读取。' }}</p>
+        <p class="slot-desc">安检期间，百官警觉概率从 3% 升至 13%，免判低忠刺杀。最后一回合仍有效。预警不会直接处置朝臣。</p>
+        <p v-if="game.summary.宫禁回报" class="slot-desc">第 {{ game.summary.宫禁回报.turn }} 回合 · 治安档 {{ game.summary.宫禁回报.grade }} · {{ game.summary.宫禁回报.reasons?.join('。') || '无新增预警' }}</p>
         <div class="btns">
-          <button class="sbtn" @click="anquanOpen=true">行安检（6回合）</button>
+          <button class="sbtn" :disabled="security?.remaining !== 0" @click="anquanOpen=true">行安检（6回合）</button>
           <button class="sbtn" @click="go('yushi','近日宫中可有异动？刺杀突发案之侦缉，御史台速查')">查突发案</button>
           <button class="sbtn" @click="go('taijian','皇城戒备如何？禁军巡防可严')">问戒备</button>
         </div>
       </div>
 
       <!-- 安检二级界面（真限频：6回合一检） -->
-      <DirectAction v-model="anquanOpen" title="紫宸殿 · 宫禁安检"
+      <DirectAction v-if="!finished" v-model="anquanOpen" title="紫宸殿 · 宫禁安检"
                     :build-intent="buildAnquan" @settled="onAnquanSettled">
-        <div class="da-row"><span class="da-k">安检</span><span>safeCheck · 6 回合排查，期间叛变触发率上升</span></div>
-        <p class="note">原版口径：安检期间百官惶恐，官员叛变触发率提高 10 个百分点；结束后才恢复常态。朱批后写入 6 回合计数，月结逐月递减。</p>
+        <p class="note">{{ security?.rule }}</p>
       </DirectAction>
 
       <!-- 结局 · 史评（原版 newEndScore / endScore / getNewEmper） -->
       <div class="slot endgame">
         <div class="slot-head">
           <span class="slot-name">结局 · 史评</span>
-          <button class="sbtn" @click="loadEnd">重算</button>
+          <button class="sbtn" :disabled="loading" @click="loadEnd">{{ finished ? '回看史评' : '重算' }}</button>
         </div>
         <div v-if="end" class="eg">
+          <p class="eg-title" role="status">{{ readBack ? '回读旧档 · ' : '' }}{{ active }} · rev{{ meta?.rev }} · {{ finished ? '正式终局' : '史评试算' }}</p>
+          <p v-if="finished" class="slot-desc">{{ end.终局.旧档 ? '旧档记载' : '终局主因' }} · {{ end.终局.主因 }}。本局已结束，可回看史评、读取其他存档或另开新局。</p>
+          <p v-else class="slot-desc">试算不写档，可以返回继续本局。<template v-if="end.终局.试算主因">若按当前条件月结，将触发{{ end.终局.试算主因 }}。</template></p>
+          <p v-if="!end.终局.寿元已载" class="slot-desc">本档寿元未载，不据此判定驾崩。</p>
+          <div class="btns">
+            <button v-if="finished" class="sbtn primary" @click="$router.push('/newgame')">另开新局</button>
+            <button v-else class="sbtn" @click="$router.push('/palace')">返回继续本局</button>
+            <button class="sbtn" @click="saveList?.scrollIntoView()">查看旧档与回退点</button>
+          </div>
           <div class="eg-top">
             <span class="eg-score">{{ end.分数 }}</span>
             <span class="eg-lv">评级 {{ end.评级 }} / 5</span>
             <span class="eg-diff">{{ end.难度.名 }} ×{{ end.难度.系数 }}</span>
           </div>
           <p class="eg-title" v-if="end.结局称号">
-            若此刻盖棺 · <b>{{ end.结局称号.name }}</b>
+            {{ finished ? '史评称号' : '试算称号' }} · <b>{{ end.结局称号.name }}</b>
             <span class="eg-same" v-if="end.同档可选.length > 1">（同档：{{ end.同档可选.join('、') }}）</span>
           </p>
-          <div class="eg-grid">
-            <div class="eg-col">
-              <div class="eg-h">文化 {{ end.分项.文化.小计 }}</div>
-              <div class="eg-r"><span>六维</span><span>{{ end.分项.文化.六维 }}</span></div>
-              <div class="eg-r"><span>科举次数</span><span>{{ end.分项.文化.科举次数 }}</span></div>
-              <div class="eg-r"><span>白名</span><span>{{ end.分项.文化.白名 }}</span></div>
-              <div class="eg-r"><span>蓝名</span><span>{{ end.分项.文化.蓝名 }}</span></div>
-              <div class="eg-r"><span>红名</span><span>{{ end.分项.文化.红名 }}</span></div>
+          <p class="slot-desc">三项合计 {{ fmtScore(end.分项.难度.原始合计) }} × {{ end.难度.系数 }}，取整得 {{ end.分数 }} 分。旧版另计 {{ end.旧版分数 }} 分。</p>
+          <details v-for="k in ['文化','经济','军事']" :key="k" class="eg-breakdown">
+            <summary>{{ k }}贡献 · {{ end.分项[k].小计 }} 分</summary>
+            <div v-for="item in end.分项[k].贡献" :key="item.项目" class="eg-r">
+              <span>{{ item.项目 }}</span>
+              <span v-if="item.数值 == null">未载，未计分</span>
+              <span v-else>{{ fmtScore(item.数值) }}<template v-if="item.除数 !== 1"> ÷ {{ item.除数 }}</template> × {{ item.权重 }} = {{ fmtScore(item.得分) }}</span>
             </div>
-            <div class="eg-col">
-              <div class="eg-h">经济 {{ end.分项.经济.小计 }}</div>
-              <div class="eg-r"><span>平均治安</span><span>{{ end.分项.经济.平均治安 }}</span></div>
-              <div class="eg-r"><span>平均民心</span><span>{{ end.分项.经济.平均民心 }}</span></div>
-              <div class="eg-r"><span>人口</span><span>{{ end.分项.经济.人口 }}</span></div>
+          </details>
+          <details class="eg-breakdown">
+            <summary>称号依据与未达条件</summary>
+            <p class="slot-desc">同评级按表中顺序取首个合格称号。资料不足时不计达成。</p>
+            <div v-for="u in end.称号依据" :key="u.id" class="eg-u">
+              <strong>{{ u.name }}</strong>{{ u.条件.length ? '' : ' · 本档评级即可' }}
+              <div v-for="c in u.条件" :key="c.条件">
+                {{ c.条件 }} · {{ !c.可判定 ? '无法判定' : c.达成 ? '已达成' : '未达成' }}<template v-if="c.可判定">（当前 {{ c.当前 }}）</template>
+              </div>
             </div>
-            <div class="eg-col">
-              <div class="eg-h">军事 {{ end.分项.军事.小计 }}</div>
-              <div class="eg-r"><span>军备</span><span>{{ end.分项.军事.军备分项 }}</span></div>
-              <div class="eg-r"><span>本国城池</span><span>{{ end.分项.军事.本国城池 }}</span></div>
-            </div>
-          </div>
-          <p class="note">
-            三项和 {{ end.分项.难度.三项和 }} × 难度系数 {{ end.难度.系数 }} = {{ end.分数 }}；
-            旧版求和口径 {{ end.旧版分数 }}。
-          </p>
-          <div v-if="end.未满足条件.length" class="eg-unmet">
-            <div class="eg-h">同档未及者</div>
-            <div v-for="u in end.未满足条件" :key="u.id" class="eg-u">
-              {{ u.name }}：<span v-for="c in u.未满足" :key="c.条件">{{ c.条件 }}<em v-if="!c.可判定">（未能判定）</em>　</span>
-            </div>
-          </div>
+          </details>
         </div>
         <p v-else class="empty">点「重算」读取当前局结局评分。</p>
       </div>
@@ -110,7 +110,7 @@
       </div>
 
       <!-- 诸档（读档 = 切活动档；原版紫宸殿「读档」语义） -->
-      <div class="snap-head" v-if="slots.length">诸档（读此档即换当前局）</div>
+      <div ref="saveList" class="snap-head" v-if="slots.length">诸档（读此档即换当前局）</div>
       <div class="snap-list" v-if="slots.length">
         <div v-for="s in slots" :key="s.slot" class="snap" :class="{ cur: s.slot === active }">
           <span class="snap-name">{{ s.slot }} · {{ s.label || '—' }}</span>
@@ -148,7 +148,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import MemorialDesk from '../components/MemorialDesk.vue'
 import EmperorStats from '../components/EmperorStats.vue'
@@ -159,6 +159,7 @@ import { useGameSession } from '../game-session'
 const router = useRouter()
 const game = useGameSession()
 // 安检二级界面
+const security = computed(() => game.summary.宫禁安检)
 const anquanOpen = ref(false)
 const buildAnquan = () => ({ action:'anquan_check', agent:'taijian', rationale:'紫禁城安检' })
 function onAnquanSettled(){ reload() }
@@ -169,6 +170,10 @@ const oplog = ref([])
 const slots = ref([])
 const active = ref('')
 const end = ref(null)
+const finished = computed(() => !!end.value?.终局?.正式)
+const saveList = ref(null)
+const readBack = ref(false)
+const fmtScore = value => Number.isFinite(value) ? +value.toFixed(6) : '—'
 const err = ref('')
 const reloadNeeded = ref(false)
 // 面板收起状态：收起来只为看背景，不丢数据（DOM 保留、只是移出视野）
@@ -181,7 +186,14 @@ async function fetchEnd() {
     end.value = null
     return
   }
+  const source = 'save_store:' + active.value + '@rev' + meta.value?.rev
   const result = await getJSON('/api/state/endgame')
+  if (source !== 'save_store:' + active.value + '@rev' + meta.value?.rev) return
+  if (result?.source && result.source !== source) {
+    end.value = null
+    reloadNeeded.value = true
+    throw new Error('当前存档已变化，请重新读取存档。')
+  }
   if (result?.error) throw new Error(result.error)
   end.value = result
 }
@@ -199,7 +211,7 @@ async function loadEnd() {
 const loading = ref(false)
 
 function go(role, say) {
-  router.push('/chat/' + role + '?from=zichen&say=' + encodeURIComponent(say))
+  router.push({ path: '/chat/' + role, query: { from: 'zichen', slot: active.value || game.active, say } })
 }
 
 function fmtT(t) { return t ? new Date(t * 1000).toLocaleString('zh-CN') : '—' }
@@ -285,6 +297,7 @@ async function doActivate(s) {
   try {
     const j = await postJSON(`/api/save/${s.slot}/activate`, {})
     if (j.ok) {
+      readBack.value = true
       const warning = await syncAfterMutation()
       err.value = warning ? `已读档「${s.slot}」，但${warning}` : ''
     } else err.value = '读档未成：' + (j.error || '未知')
@@ -305,6 +318,7 @@ async function doDelete(s) {
   try {
     const j = await postJSON(`/api/save/${s.slot}/delete`, { confirm: s.slot })
     if (j.ok) {
+      if (s.slot === active.value) readBack.value = false
       const warning = await syncAfterMutation()
       let currentState = ''
       if (j.新活动档) currentState = `，当前档改为 ${j.新活动档}`
@@ -318,14 +332,15 @@ async function doDelete(s) {
 }
 
 async function doRollback(s) {
-  if (!confirm(`回退到 rev${s.rev}（${s.name}）？当前进度将被此次朱批前的存档覆盖。`)) return
+  if (!confirm(`恢复 rev${s.rev} 的快照（${s.name}）？当前进度将被覆盖，原有待批奏折将失效，须驳回后重新拟办。`)) return
   loading.value = true
   err.value = ''
   try {
-    const j = await postJSON(`/api/save/${meta.value.slot}/rollback`, { name: s.name })
+    const j = await postJSON(`/api/save/${meta.value.slot}/rollback`, { name: s.name, expect_rev: meta.value.rev })
     if (j.ok) {
+      readBack.value = true
       const warning = await syncAfterMutation()
-      const done = '已回退到 rev' + j.rev
+      const done = `已恢复 rev${s.rev} 的快照，当前版本为 rev${j.rev}`
       err.value = warning ? `${done}，但${warning}` : ''
       alert(done)
     } else err.value = '回退未成：' + (j.error || j.reason || '未知')
@@ -410,7 +425,10 @@ onMounted(reload)
 .eg-title { color: #f3e6c8; font-size: .95rem; margin: .2rem 0 .7rem; }
 .eg-title b { color: var(--jin); }
 .eg-same { color: var(--ink-dim); font-size: .78rem; }
-.eg-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: .8rem 1.2rem; }
+.eg-breakdown { padding: .5rem 0; border-top: 1px solid rgba(201,164,92,.25); }
+.eg-breakdown summary { color: var(--jin); cursor: pointer; font-size: .88rem; }
+.eg-breakdown .eg-r { gap: .6rem; flex-wrap: wrap; line-height: 1.6; }
+.eg-breakdown .eg-u { font-size: .82rem; line-height: 1.65; margin-top: .45rem; }
 .eg-h { color: var(--jin-dim); font-size: .82rem; border-bottom: 1px solid rgba(201,164,92,.2);
   padding-bottom: .2rem; margin-bottom: .3rem; }
 .eg-r { display: flex; justify-content: space-between; color: var(--ink-dim); font-size: .78rem;

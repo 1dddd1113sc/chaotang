@@ -8,7 +8,7 @@
     </header>
     <div class="body">
       <p class="tip">
-        原版 <code>EventLockMap.jingCheng_RoleMap</code> 口径：按场景分格，每人带时段与「是否已见」。
+        选一处街巷，看看昼夜间都能遇见谁。
         存档现有 <b>{{ sum.总数 ?? '…' }}</b> 人，已见 <b>{{ sum.已触发 ?? '…' }}</b>，
         分布 <b>{{ sum.场景数 ?? '…' }}</b> 处。
       </p>
@@ -36,7 +36,7 @@
           </div>
           <div class="grid">
             <button v-for="(p, i) in curList" :key="i" class="person"
-                    :class="{ seen: p.已触发 }" @click="talk(p)">
+                    :class="{ seen: p.已触发 }" @click="talk(p, $event.currentTarget)">
               <span class="p-name">{{ p.名称 || ('未知(' + p.id + ')') }}</span>
               <span class="p-meta">
                 {{ p.时段 ? '夜' : '昼' }}<template v-if="p.事由"> · {{ p.事由 }}</template>
@@ -52,12 +52,9 @@
       <div v-if="dlg" class="dlg">
         <div class="panel-head">
           <span class="dlg-name">{{ dlg.NPC || '路人' }}</span>
-          <span v-if="dlg.说明 && dlg.说明 !== dlg.NPC" class="ph-sub">{{ dlg.说明 }}</span>
-          <button class="dlg-close" @click="dlg = null">×</button>
+          <button ref="closeButton" class="dlg-close" @click="closeTalk()">离开</button>
         </div>
-        <p v-if="dlg.条件 && dlg.条件.length" class="note warn">
-          此对话带运行时条件（{{ dlg.条件.length }} 项），离线无法求值，仅作参考。
-        </p>
+        <p v-if="dlg.条件?.length" class="note warn">此番对话要等时机合适才会发生。</p>
         <div class="lines">
           <p v-for="l in dlg.台词 || []" :key="l.序号" class="line"
              :class="{ aside: l.说话人 === '旁白' }">
@@ -66,15 +63,19 @@
           </p>
         </div>
         <!-- 取对话失败与“原版无台词”分开显示，错误文本不经 v-html 渲染 -->
-        <p v-if="dlg.取对话失败" class="note warn" role="alert">{{ dlg.取对话失败 }}</p>
-        <p v-else-if="!(dlg.台词 || []).length" class="note" v-html="emptyWhy(dlg)"></p>
+        <p v-if="dlg.waiting" class="note" role="status">正在问候…</p>
+        <p v-else-if="dlg.failed" class="note warn" role="alert">一时没听清，请再问一次。
+          <button type="button" class="retry" @click="talk(speaker, opener)">重试</button>
+        </p>
+        <p v-else-if="!dlg.台词?.length" class="note" role="status">{{ emptyWhy(dlg) }}</p>
       </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onBeforeUnmount, onMounted } from 'vue'
+import { ref, computed, nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
+import { useGameSession } from '../game-session'
 import MemorialDesk from '../components/MemorialDesk.vue'
 import EmperorStats from '../components/EmperorStats.vue'
 import { getJSON, sceneUrl } from '../api'
@@ -89,7 +90,10 @@ let loadSequence = 0
 let talkSequence = 0
 let alive = true
 
-function errorText(e) { return e?.message || String(e || '未知错误') }
+const game = useGameSession()
+const closeButton = ref(null)
+let speaker = null
+let opener = null
 
 const curList = computed(() => events.value.filter(e => e.场景 === cur.value))
 const curName = computed(() => {
@@ -97,40 +101,32 @@ const curName = computed(() => {
   return g ? (g.场景名 || ('场景' + g.场景)) : '—'
 })
 
-function pick(s) { cur.value = s; dlg.value = null }
+function closeTalk(restore = true) {
+  talkSequence++
+  dlg.value = null
+  if (restore) opener?.focus()
+  speaker = opener = null
+}
+function pick(s) { closeTalk(false); cur.value = s }
 
-/** 点人 → 取其对话。NPC id 是「NPC 类型 id」，原版据此查 cd_npcRoleDialogue。 */
-async function talk(p) {
+async function talk(p, trigger) {
+  if (!p) return
   const sequence = ++talkSequence
+  speaker = p
+  opener = trigger
+  dlg.value = { NPC: p.名称, waiting: true }
+  nextTick(() => { if (sequence === talkSequence) closeButton.value?.focus() })
   try {
     const result = await getJSON('/api/state/npc/' + encodeURIComponent(p.id))
-    if (alive && sequence === talkSequence) dlg.value = result
-  } catch (e) {
-    if (alive && sequence === talkSequence) {
-      dlg.value = { NPC: p.名称, 台词: [], 取对话失败: '取对话失败：' + errorText(e) }
-    }
+    if (!Array.isArray(result?.台词)) throw Error()
+    if (alive && sequence === talkSequence) dlg.value = { ...result, NPC: p.名称 || result.NPC }
+  } catch {
+    if (alive && sequence === talkSequence) dlg.value = { NPC: p.名称, failed: true }
   }
 }
-
-/** 无台词时给出具体原因，不糊一句「无话可说」。
- *  实测数据：存档引用的 243 条对话里，124 条有子表、119 条 cfg.name 为空
- *  （多为剧情类对话，原版靠剧情触发，离线没有节点树可走）。 */
 function emptyWhy(d) {
-  if (!d) return ''
-  // 后端三种情形：有备注（子表问题）/ 说明含「无可用对话配置」/ 其他
-  if (d.备注) {
-    if (d.子表 === '') {
-      return '此人的对话配置在 <code>cd_npcRoleDialogue.cfg</code> 里 <code>name</code> 为空'
-        + '（原版靠剧情触发，没有独立节点树），故无台词可播。'
-        + '这是原版表本身的缺口，不是取数失败。'
-    }
-    return '对话子表 <code>cd_npcRoleDialogue__' + d.子表 + '.json</code> 缺失或为空。'
-  }
-  if (String(d.说明 || '').includes('无可用对话配置')) {
-    return '此人在 <code>cd_npcRole.npc</code> 里没有配 <code>duihuaIds</code>'
-      + '（多为野兽、无名路人一类，原版本就不与之交谈）。'
-  }
-  return '此人无话可说。'
+  if (String(d.说明 || '').includes('无可用对话配置')) return '此人不便攀谈，可往别处走走。'
+  return '此人眼下无话要说，可先行离开。'
 }
 
 async function load() {
@@ -149,19 +145,26 @@ async function load() {
     }
   } catch (e) {
     if (alive && sequence === loadSequence) {
-      loadError.value = '市井人物读取失败：' + errorText(e)
+      loadError.value = '一时未能打听到街巷里的消息，请稍后再试。'
     }
   } finally {
     if (alive && sequence === loadSequence) loading.value = false
   }
 }
 
+watch(() => game.active, () => {
+  closeTalk(false)
+  events.value = []
+  sum.value = {}
+  cur.value = null
+  load()
+})
 onMounted(load)
 onBeforeUnmount(() => { alive = false; loadSequence++; talkSequence++ })
 </script>
 
 <style scoped>
-.scene-page { height: 100vh; display: flex; flex-direction: column;
+.scene-page { height: 100%; min-height: 0; display: flex; flex-direction: column;
   color: var(--ink); font-family: var(--font-song, "STSong", serif); }
 
 .topbar { display: flex; align-items: center; gap: 1rem; padding: .5rem 1.2rem; }

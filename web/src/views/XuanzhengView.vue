@@ -26,6 +26,7 @@
                   :title="countryTitle(c)">
             <span>{{ c.name }}</span>
             <span v-if="c.diyi!=null" class="pill-enemy" :class="{ war: c.diyi >= 800, friendly: c.diyi < 400 }">敌意 {{ c.diyi }}</span>
+            <span v-if="c.relation" class="pill-done">{{ relationLabel(c) }}</span>
             <span v-if="c.waijiao === 1" class="pill-done">本月已交涉</span>
             <span v-if="c.suoyao === 1" class="pill-done">本月已索贡</span>
           </button>
@@ -39,27 +40,46 @@
           <div class="country-stats">
             <span>敌意 {{ pickedCountry.diyi ?? '—' }} <em>{{ enemyHint(pickedCountry) }}</em></span>
             <span>兵力 {{ fmtWan(pickedCountry.jundui) }}</span>
-            <span>本月交涉：{{ pickedCountry.waijiao === 1 ? '已办' : '未办' }}</span>
-            <span>本月索贡：{{ pickedCountry.suoyao === 1 ? '已办' : '未办' }}</span>
-            <span v-if="pickedCountry.maoyi_count">商队 {{ pickedCountry.maoyi_count }} 支</span>
+            <span>本月交涉剩余 {{ pickedCountry.waijiao > 0 ? 0 : 1 }}/1 次</span>
+            <span>本月索贡剩余 {{ pickedCountry.suoyao > 0 ? 0 : 1 }}/1 次</span>
+            <span v-if="pickedCountry.maoyi_count">商队 {{ pickedCountry.maoyi_count }} 支，余 {{ pickedCountry.maoyi_left ?? '—' }} 回合可再通商</span>
+            <span v-else>无商队在途</span>
           </div>
+          <p v-if="pickedCountry.relation" class="note">
+            <span v-if="pickedCountry.relation_huihe != null">第 {{ pickedCountry.relation_huihe }} 回合缔约。</span>
+            好感每月减 1，目前余 {{ pickedCountry.favor }}。归零时自然解除，敌意不变。
+          </p>
+          <p v-if="effects.error || effects.block" class="note" role="status">{{ effects.error || '卡效限制，暂不能解除关系。' }}</p>
+          <section v-if="!pickedCountry.relation && !effects.error && effects.effects" class="alliance" aria-label="结盟依据">
+            <p v-if="actionBlockedReason('lianmeng')">普通结盟 · {{ actionBlockedReason('lianmeng') }}</p>
+            <p v-else>{{ allianceRule('lianmeng') }}</p>
+            <p v-if="effects.paid">{{ allianceRule('paid') }}</p>
+            <p v-if="!effects.effects.length" class="note">当前无适用的结盟卡效。</p>
+            <div v-for="row in effects.effects" :key="row.code" class="note">
+              {{ effectNames[row.code] }}（{{ row.code }}）
+              <span v-if="row.matched.length || row.value">{{ row.matched.join('、') || '其他增益' }} · {{ effectValue(row) }}</span>
+              <span v-if="row.missed.length">{{ row.missed.join('、') }} · 条件未满足</span>
+            </div>
+            <p class="note">{{ effects.effects.length ? '卡片按类型/卡号列示。' : '' }}结盟不消耗卡牌。直接成约时不再判定成功率。</p>
+          </section>
+          <p v-else-if="effects.source" class="note">卡效依据（类型/卡号） {{ effects.source }}</p>
         </div>
       </div>
       <div class="panel">
-        <div class="panel-head">外交六事 <span class="status-chip guide">直接落账</span></div>
-        <p class="row"><span>联姻六面骰五成 · 结盟须友善（敌意 &lt; 400）· 交涉、贸易、索贡各依本月度额办理</span></p>
+        <div class="panel-head">外交事务 <span class="status-chip guide">御批后生效</span></div>
+        <p class="row"><span>交涉与通商共用每月 1 次额度，索贡另计。月初恢复次数，在途商队仍须等到期。</span></p>
         <div class="btns">
-          <button v-for="(label,k) in DIP" :key="k" class="abtn"
+          <button v-for="(label,k) in options" :key="k" class="abtn"
                   :disabled="cid==null || !!actionBlockedReason(k)"
                   :title="actionBlockedReason(k) || actionHint(k)"
                   @click="go(k)">{{ label }}</button>
         </div>
         <p class="note">
           先点上方选定一国{{ pickedCountry ? '（已选：'+pickedCountry.name+'）' : '' }}。
-          本版六项御批后按结果办理，均不额外推进行动时辰。
+          本页各项均不额外推进行动时辰。
         </p>
       </div>
-      <DirectAction v-model="dipOpen" :title="'宣政殿 · '+(dipAction?DIP[dipAction]:'')" :build-intent="buildDip" @settled="onSettled">
+      <DirectAction :key="dialogKey" v-model="dipOpen" :title="'宣政殿 · '+(dialogLabel || '')" :build-intent="buildDip" @settled="onSettled">
         <div class="da-row"><span class="da-k">对象国</span><span>{{ pickedCountry?pickedCountry.name:'未选' }}</span></div>
         <template v-if="pickedCountry">
           <div class="da-row"><span class="da-k">当前国势</span>
@@ -68,7 +88,7 @@
             <span>交涉{{ pickedCountry.waijiao === 1 ? '已办' : '未办' }} · 索贡{{ pickedCountry.suoyao === 1 ? '已办' : '未办' }}</span></div>
         </template>
         <p class="note">{{ dipAction ? actionHint(dipAction) : '' }}</p>
-        <p class="note">朱批准奏后按原版判定并更新该国外交账；联盟可能受挫而关系不变。本页动作不自动触发使者剧情或推进时辰。</p>
+        <p class="note">御批后按奏折所列条件办理，不额外推进时辰。</p>
       </DirectAction>
     </div>
   </div>
@@ -90,25 +110,63 @@ let refreshSeq = 0
 const dipOpen = computed({ get:()=>dipAction.value!=null, set:v=>{ if(!v) dipAction.value=null } })
 const pickedCountry = computed(()=>countries.value.find(c=>c.id===cid.value))
 const DIP = { waijiao:'交涉', lianyin:'联姻和亲', lianmeng:'结盟', chenshu:'收为臣属', maoyi:'通商贸易', suoyao:'索要进贡' }
+const effects = computed(()=>pickedCountry.value?.diplomacy_cards || {})
+const effectNames = {1893:'皇威结盟',740:'直接成约',1565:'成功率',2044:'成约好感'}
+function signed(n) { return n > 0 ? '+' + n : String(n) }
+function effectValue(row) {
+  if (typeof row.value === 'boolean') return row.value ? '生效' : '未生效'
+  return signed(row.value) + (row.code === 1565 ? ' 个百分点' : '')
+}
+function allianceRule(action) {
+  const e = effects.value
+  const paid = action === 'paid'
+  const base = pickedCountry.value?.diyi < 100 ? 30 : 10
+  const chance = Math.min(100, Math.max(0, base + (e.bonus || 0)))
+  const start = paid ? 12 : 36
+  const favor = e.favor || 0
+  const rule = paid ? '皇威结盟 · 准奏时扣 200 皇威，直接成约'
+    : e.forced ? '普通结盟 · 卡效直接成约，不耗皇威'
+    : '普通结盟 · 成功率 ' + chance + '%（基础 ' + base + '%，卡牌 ' + signed(e.bonus || 0) + ' 个百分点），不耗皇威，失败关系不变'
+  return rule + '。成约好感 ' + (start + favor) + '（基础 ' + start + '，技能未参与，卡牌 ' + signed(favor) + '）。'
+}
+const options = computed(()=>({ ...DIP,
+  ...(effects.value.paid ? { paid:'皇威结盟' } : {}),
+  ...(pickedCountry.value?.relation ? {release:pickedCountry.value.relation === 1 ? '解除同盟' : '解除臣属'} : {})
+}))
+const dialogKey = ref(''), dialogLabel = ref(''), original = ref(null)
 const ACTION_DESC = {
   waijiao: '遣使交涉，并记本月外交已办。',
-  lianyin: '六面骰五成概率和亲：成功时交战敌意（≥800）降为 500，其余敌意降 100；失败增敌意 100。',
-  lianmeng: '须敌意低于 400；尊敬成功率 30%，友善成功率 10%。成约写双边好感 36，失败不改关系，不消耗皇威。',
+  lianyin: '和亲有六分之五的机会成功。成功时交战敌意（≥800）降为 500，其余敌意降 100。失败增敌意 100。',
   chenshu: '我方总战力须至少为对方十倍，且对方非死战、主君非坚毅或霸道；成功只改臣属关系、好感记 36，不改敌意。',
   maoyi: '遣使通商，记一支 12 回合商队，并记本月外交已办。',
   suoyao: '索要进贡，记本月索贡已办；有索贡点数时耗 1 点，敌意上升 10–15，国力增 50。',
+  release: '双方恢复普通关系，好感清零，对方敌意增加 50。不扣银两和皇威，不影响商队和本月额度。',
 }
 const buildDip = () => {
-  if (!dipAction.value || cid.value==null) return null
-  return { action:dipAction.value, agent:'chancellor', country:cid.value, rationale:DIP[dipAction.value] }
+  const a = dipAction.value, c = pickedCountry.value
+  if (!a || !c) return null
+  if (original.value?.id !== c.id || original.value.name !== c.name || original.value.relation !== c.relation ||
+      original.value.relation_huihe !== c.relation_huihe) throw new Error('对象国或关系已变，请重选。')
+  if (actionBlockedReason(a)) throw new Error(actionBlockedReason(a))
+  return { action:({release:'waijiao', paid:'lianmeng'})[a] || a,
+    ...(a === 'release' ? {op:'解除', 原关系:c.relation, 对象国:c.name} : {}),
+    ...(a === 'paid' ? {op:'皇威结盟', 对象国:c.name} : {}),
+    agent:'chancellor', country:c.id, rationale:dialogLabel.value }
 }
-function go(a){ if(cid.value==null) return; dipAction.value=a }
+function go(a){
+  if (actionBlockedReason(a)) return
+  original.value = pickedCountry.value
+  dialogLabel.value = options.value[a]
+  dialogKey.value = [game.active,cid.value,dialogLabel.value].join('/')
+  dipAction.value = a
+}
 
 function fmtWan(v) {
   if (v == null) return '—'
   return v >= 10000 ? (v / 10000).toFixed(1) + ' 万' : String(v)
 }
 function relationLabel(c) {
+  if (c?.relation_valid === false) return '关系待核'
   if (c?.relation === 1) return '已结盟'
   if (c?.relation === 2) return '已臣属'
   return '普通关系'
@@ -119,7 +177,7 @@ function enemyHint(c) {
   if (d >= 800) return '交战'
   if (d >= 400) return '戒备'
   if (d >= 100) return '友善'
-  return '亲善'
+  return '尊敬'
 }
 function countryTitle(c) {
   const parts = []
@@ -128,11 +186,18 @@ function countryTitle(c) {
   if (c.suoyao === 1) parts.push('本月已索贡')
   return parts.join(' · ')
 }
-function actionHint(a) { return ACTION_DESC[a] || '' }
+function actionHint(a) {
+  if (a === 'paid' || a === 'lianmeng') return allianceRule(a)
+  return ACTION_DESC[a] || ''
+}
 function actionBlockedReason(a) {
   const c = pickedCountry.value
   if (!c) return '请先选定一国'
+  if (['release','paid','lianmeng'].includes(a) && effects.value.error) return effects.value.error
+  if (a === 'paid' && !effects.value.paid) return '皇威结盟条件未满足'
+  if (a === 'release' && effects.value.block) return '卡效限制，暂不能解除关系'
   if (a === 'waijiao' && c.waijiao === 1) return '本月已遣使交涉，下月再议'
+  if (a === 'release' && !c.relation) return '当前没有可解除的同盟或臣属关系'
   if (a === 'maoyi' && (c.waijiao === 1 || c.maoyi_count > 0)) {
     return c.maoyi_count > 0 ? '该国已有商队往来' : '本月已遣使交涉，下月再议贸易'
   }
@@ -140,7 +205,7 @@ function actionBlockedReason(a) {
   if (a === 'lianmeng') {
     if (c.relation === 1) return '两国已缔盟约'
     if (c.relation === 2) return '该国已为臣属'
-    if (Number(c.diyi ?? 0) >= 400) return '须先修好至友善（敌意低于 400）'
+    if (!effects.value.forced && Number(c.diyi ?? 0) >= 400) return '须先修好至友善（敌意低于 400）'
   }
   if (a === 'chenshu') {
     if (c.relation === 1) return '两国已缔盟约，须先解除联盟再议臣属'
@@ -178,7 +243,7 @@ async function refresh() {
     const j = await getJSON('/api/state/diplomacy')
     if (seq !== refreshSeq) return
     if (!j || j.ok === false || j.error) throw new Error(j?.reason || j?.error || '外交名册读取失败')
-    countries.value = (j.countries || []).filter(c => c.name && c.name !== '叛军')
+    countries.value = (j.countries || []).filter(c => c.name && c.name !== '叛军' && Number(c.id) > 1)
     if (!countries.value.some(c => c.id === cid.value)) cid.value = countries.value[0]?.id ?? null
   } catch (e) {
     if (seq !== refreshSeq) return
@@ -204,7 +269,7 @@ watch(() => [game.active, game.activeSave?.rev], refresh, { immediate: true })
 </script>
 
 <style scoped>
-.scene-page { height: 100vh; display: flex; flex-direction: column;
+.scene-page { height: 100%; min-height: 0; display: flex; flex-direction: column;
   color: var(--ink); font-family: var(--font-song, "STSong", serif); }
 
 .topbar { display: flex; align-items: center; gap: 1rem; padding: .5rem 1.2rem; }
@@ -216,6 +281,9 @@ watch(() => [game.active, game.activeSave?.rev], refresh, { immediate: true })
 .panel { background: rgba(30,24,18,.58); backdrop-filter: blur(6px); border: 1px solid rgba(201,164,92,.3);
   border-radius: 4px; padding: .9rem 1.1rem; margin-bottom: 1rem; }
 .panel-head { color: var(--jin); letter-spacing: .15em; margin-bottom: .6rem; font-size: 1rem; }
+.alliance { margin-top:.6rem; padding-top:.5rem; border-top:1px solid #c9a45c55; line-height:1.6; font-size:.9rem; overflow-wrap:anywhere }
+.alliance p { margin:.25rem 0 }
+.alliance span { display:inline-block; margin-inline-end:.5rem; color:var(--ink) }
 .panel-head { display: flex; align-items: center; justify-content: space-between; gap: .8rem; }
 .row { display: flex; justify-content: space-between; padding: .3rem 0;
   color: var(--ink-dim); font-size: .88rem; border-bottom: 1px dashed rgba(201,164,92,.15); }
@@ -251,12 +319,18 @@ watch(() => [game.active, game.activeSave?.rev], refresh, { immediate: true })
 .pill-done { color: #bdaf8c; }
 .pick.on .pill-enemy, .pick.on .pill-done { color: #342817; }
 .country-card { margin-top: .8rem; padding-top: .7rem; border-top: 1px dashed rgba(201,164,92,.24); }
-.country-main { display: flex; align-items: baseline; gap: .8rem; color: var(--ink); }
+.country-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: .8rem; color: var(--ink); }
 .country-main b { color: var(--jin); font-weight: normal; letter-spacing: .12em; }
 .country-main span { color: var(--ink-dim); font-size: .78rem; }
 .country-stats { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin-top: .35rem;
   color: var(--ink-dim); font-size: .78rem; }
 .country-stats em { font-style: normal; color: #d7bb7c; }
-.note { color: var(--ink-dim); font-size: .75rem; margin-top: .6rem; }
+.note { color: var(--ink-dim); font-size: .82rem; margin-top: .6rem; line-height: 1.7; overflow-wrap:anywhere; }
+@media (max-width:600px) {
+  .body { padding: .6rem .75rem; }
+  .topbar, .pick { flex-wrap: wrap; gap: .5rem; }
+  .topbar { padding: .5rem .75rem; }
+  .abtn { min-height: 44px; }
+}
 .empty { color: var(--ink-dim); font-size: .84rem; padding: .4rem 0; }
 </style>

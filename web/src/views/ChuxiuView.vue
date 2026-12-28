@@ -62,6 +62,7 @@
 
     <section class="selection-dialogue" aria-label="储秀殿奏报" aria-live="polite">
       <span class="speaker">{{ motionPhase === 'calling' ? '内侍' : stageCandidate?.impression?.text && !notice ? '殿前' : '司礼监' }}</span>
+      <button v-if="current?.selection_story?.entries?.length && motionPhase === 'presenting'" class="records-open" @click="openStory">殿选记事</button>
       <p v-if="motionPhase === 'calling'">宣 {{ announcedName }} 入殿，内侍启帘引至御前。</p>
       <p v-else-if="notice">{{ notice }}</p>
       <p v-else-if="stageCandidate && motionPhase !== 'entering'">{{ introduction }}</p>
@@ -69,7 +70,7 @@
       <p v-else-if="visibleCast.length">{{ tab === 'pending' ? '秀女在殿外候旨，请陛下传见。' : '留居美人已呈上名册，请陛下点名传见。' }}</p>
       <p v-else>储秀殿候旨。传旨开选秀后，新进候选依名册入殿。</p>
       <div v-if="current && motionPhase === 'presenting'" class="selection-actions">
-        <button type="button" class="talk" @click="questionCandidate">召前问话</button>
+        <button ref="askButton" type="button" class="talk" @click="questionCandidate">召前问话</button>
         <button type="button" class="admit" @click="decide('admit')">册入后宫</button>
         <button v-if="current.selection_status === 'pending'" type="button" @click="decide('retain')">留居储秀阁</button>
         <button type="button" @click="decide('dismiss')">退选出宫</button>
@@ -81,26 +82,45 @@
       </div>
     </section>
 
+    <GameDialog v-model="reading" title="殿选记事">
+      <template v-if="current?.selection_story">
+        <p>{{ current.holder }} · 第 {{ index + 1 }} / {{ current.selection_story.entries.length }} 则</p>
+        <p aria-live="polite" class="story-entry">{{ current.selection_story.entries[index]?.text }}</p>
+        <p v-if="current.selection_story.reply">{{ current.selection_story.reply }} · {{ current.selection_story.reward }}（已记入宫籍）</p>
+        <div class="story-buttons">
+          <button v-if="index" class="ui-btn" @click="index--">上一则</button>
+          <button v-if="index + 1 < current.selection_story.entries.length" class="ui-btn" @click="index++">下一则</button>
+          <template v-else-if="!current.selection_story.reply">
+            <button class="ui-btn" @click="comment('praise')">嘉勉 · 宠爱 +1</button>
+            <button class="ui-btn" @click="comment('study')">勉学 · 经验 +1</button>
+          </template>
+        </div>
+        <p v-if="!current.selection_story.reply">批语随留居或册入奏折一同生效，每人限一次。</p>
+      </template>
+    </GameDialog>
     <DirectAction v-model="openSelection" title="开选秀" :build-intent="buildSelection" @settled="onSelectionSettled">
       <p>传司礼监会同礼部，呈进十名新候选，录明姓名、家世、性情。御批后进入本殿名册，逐人问话裁定。</p>
     </DirectAction>
     <DirectAction v-model="decisionOpen" :title="decisionTitle" :build-intent="buildDecision" @settled="onDecisionSettled">
       <p>{{ decisionTarget?.holder }} · {{ decisionTitle }}</p>
       <p>{{ decisionDescription }}</p>
+      <p v-if="decisionOp !== 'dismiss' && response">随旨记入 · {{ response === 'praise' ? '嘉勉，宠爱 +1' : '勉学，经验 +1' }}</p>
       <p class="decision-time">御批办结耗一时段。深夜办结后进入下月，宫中与朝政一并结算。</p>
     </DirectAction>
   </div>
 </template>
 
 <script setup>
-import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { getJSON, portraitCandidates, sceneUrl } from '../api'
 import { useGameSession } from '../game-session'
 import Portrait from '../components/Portrait.vue'
+import GameDialog from '../components/GameDialog.vue'
 import DirectAction from '../components/DirectAction.vue'
 
 const router = useRouter()
+const askButton = ref(null)
 const game = useGameSession()
 const cast = ref([])
 const batch = ref(0)
@@ -127,6 +147,17 @@ const resident = computed(() => cast.value.filter(candidate => candidate.selecti
 const visibleCast = computed(() => tab.value === 'pending' ? pending.value : resident.value)
 const current = computed(() => visibleCast.value.find(candidate => candidate.id === selectedId.value) || null)
 const stageCandidate = computed(() => departing.value || current.value)
+const reading = ref(false), response = ref(''), index = ref(0)
+function openStory() { index.value = 0; reading.value = true }
+function comment(value) {
+  reading.value = false
+  response.value = value
+  notice.value = value === 'praise' ? '已拟嘉勉，待留居或册入时随旨记入。' : '已拟勉学，待留居或册入时随旨记入。'
+}
+watch(() => [game.active, current.value?.id, current.value?.selection_status, current.value?.selection_story?.reply].join('|'), () => {
+  reading.value = false
+  response.value = ''
+})
 const motionBusy = computed(() => !['idle', 'presenting'].includes(motionPhase.value))
 const introduction = computed(() => {
   const candidate = stageCandidate.value
@@ -209,11 +240,15 @@ async function callCandidate(candidate) {
   announcedName.value = ''
   motionPhase.value = 'presenting'
   remember()
+  await nextTick()
+  if (!disposed && generation === motionRequest) askButton.value?.focus()
 }
 function questionCandidate() {
   if (!current.value || motionPhase.value !== 'presenting') return
   remember()
-  router.push({ path: `/chat/role:${current.value.id}`, query: { from: 'chuxiu' } })
+  router.push({ path: `/chat/role:${current.value.id}`, query: {
+    from: 'chuxiu', slot: game.active,
+  } })
 }
 function decide(op) {
   if (!current.value || motionPhase.value !== 'presenting') return
@@ -226,6 +261,7 @@ function buildSelection() {
 }
 function buildDecision() {
   return decisionTarget.value ? { action: 'select_consort', agent: 'taijian', op: decisionOp.value,
+    ...(response.value && decisionOp.value !== 'dismiss' ? {response:response.value, entries:decisionTarget.value.selection_story.entries.map(e => e.id)} : {}),
     target_role: decisionTarget.value.id, target_name: decisionTarget.value.holder,
     rationale: `${decisionTitle.value}：${decisionTarget.value.holder}` } : null
 }
@@ -283,6 +319,7 @@ async function reload() {
       // 必须同步进入御前呈见阶段，避免只显示立绘而丢掉档案与裁定按钮。
       announcedName.value = ''
       motionPhase.value = 'presenting'
+      nextTick(() => { if (!disposed && generation === request) askButton.value?.focus() })
     }
     remember()
   } catch (failure) {
@@ -309,8 +346,14 @@ onBeforeUnmount(() => { disposed = true; request++; stopMotion() })
 </script>
 
 <style scoped>
+.records-open { position:absolute; right:12px; top:2px; color:var(--jin); padding:.45rem .8rem; margin-left:.8rem; min-height:44px; font:inherit; border:1px solid #c9a45c80; background:#38291a; cursor:pointer }
+.story-buttons { display:flex; flex-wrap:wrap; gap:.6rem }
+.story-buttons button { min-height:44px }
+.story-entry { line-height:1.9; padding:1rem; border-left:2px solid var(--jin); background:#c9a45c11 }
+.records-open:focus-visible, .story-buttons button:focus-visible { outline:2px solid var(--jin); outline-offset:2px }
 .selection-scene { height:100%; min-height:0; display:flex; flex-direction:column; position:relative; isolation:isolate; color:#eee2c9; background:#241e16 var(--selection-bg) center center/cover no-repeat; font-family:var(--font-song,"STSong",serif); }
 .selection-scene::before { content:''; position:absolute; inset:0; z-index:-1; background:linear-gradient(90deg,#151610bc,transparent 42%,#141b1999),linear-gradient(0deg,#14130de0,transparent 42%,#15130c70); }
+:global(.game-viewport > .selection-scene:has(~ .enc-bar)) { box-sizing:border-box; padding-bottom:76px; }
 .selection-header { display:flex; align-items:center; gap:22px; padding:18px 28px; min-height:64px; box-sizing:border-box; }
 .selection-header a { color:#e0cfab; text-decoration:none; padding:10px 0; }
 .selection-header h1 { font-size:24px; font-weight:400; margin:0; letter-spacing:.22em; color:#f2d8a0; }
@@ -353,7 +396,7 @@ button:focus-visible,a:focus-visible { outline:2px solid #f5d695; outline-offset
 .roster-tabs { display:flex; flex-shrink:0; border-bottom:1px solid #c5a36a55; }.roster-tabs button { flex:1; padding:12px 6px; border:0; border-radius:0; background:transparent; font-size:14px; color:#a9b0a2; }.roster-tabs button[aria-pressed=true] { color:#f2d9a1; box-shadow:inset 0 -2px #d6b478; background:#a9915a18; }
 .candidate-roster ol { list-style:none; padding:8px; margin:0; overflow-y:auto; scrollbar-width:thin; }.candidate-roster li+li { margin-top:2px; }.candidate-roster li button { display:flex; justify-content:space-between; align-items:center; width:100%; background:transparent; border:1px solid transparent; text-align:left; }.candidate-roster li button.active { border-color:#d5b87870; background:#a9905726; }.candidate-roster li small { color:#bdbda4; font-size:11px; }.roster-empty { padding:10px 18px; font-size:14px; line-height:1.8; color:#c9c4af; }
 .selection-dialogue { flex-shrink:0; margin:0 28px 20px; padding:16px 24px 18px; position:relative; background:linear-gradient(90deg,#20251df5,#20231ded); border:1px solid #c4ac7780; box-shadow:0 -8px 32px #11160e35; min-height:115px; box-sizing:border-box; }
-.speaker { display:inline-block; color:#eed39b; letter-spacing:.16em; font-size:15px; }.selection-dialogue>p { margin:10px 0 16px; font-size:15px; line-height:1.8; color:#e2dcc9; }.selection-actions { display:flex; gap:10px; flex-wrap:wrap; }.selection-actions .talk { background:#405249cc; border-color:#92a18e80; }.selection-actions .admit { background:#7e3828c9; border-color:#c39367; }.scene-feedback { position:absolute; z-index:2; top:80px; left:50%; transform:translateX(-50%); background:#29271bf2; padding:12px 18px; border:1px solid #b9945b; max-width:90%; }.scene-feedback button { margin-left:12px; }.decision-time { color:#cab994; font-size:13px; }
+.speaker { display:inline-block; color:#eed39b; letter-spacing:.16em; font-size:15px; }.selection-dialogue>p { margin:16px 0 16px; font-size:15px; line-height:1.8; color:#e2dcc9; }.selection-actions { display:flex; gap:10px; flex-wrap:wrap; }.selection-actions .talk { background:#405249cc; border-color:#92a18e80; }.selection-actions .admit { background:#7e3828c9; border-color:#c39367; }.scene-feedback { position:absolute; z-index:2; top:80px; left:50%; transform:translateX(-50%); background:#29271bf2; padding:12px 18px; border:1px solid #b9945b; max-width:90%; }.scene-feedback button { margin-left:12px; }.decision-time { color:#cab994; font-size:13px; }
 .candidate-enter-active { transition:opacity .42s ease,transform .62s cubic-bezier(.16,.76,.24,1),filter .42s ease; }.candidate-leave-active { transition:opacity .18s ease,transform .18s ease; }.candidate-enter-from { opacity:0; transform:translateX(34vw) scale(.96); filter:blur(3px); }.candidate-leave-to { opacity:0; transform:translateX(-20vw) scale(.97); }
 @media(max-width:950px) { .selection-header { padding:12px 18px; gap:14px; }.selection-header>span { display:none; }.selection-body { grid-template-columns:180px minmax(0,1fr) 172px; gap:10px; padding:0 18px; }.candidate-profile { padding:16px; }.candidate-profile h2 { font-size:24px; }.candidate-record dl { grid-template-columns:1fr; gap:7px; }.selection-dialogue { margin:0 18px 14px; padding:14px 18px; } }
 @media(max-width:650px) { .selection-header { min-height:60px; gap:12px; padding:8px 12px; }.selection-header h1 { font-size:19px; }.selection-header>button { font-size:12px; padding:6px 10px; }.selection-header a { font-size:13px; }.selection-body { grid-template-columns:minmax(0,1fr) 108px; grid-template-rows:minmax(0,1fr) auto; padding:0 10px; gap:4px 6px; }.candidate-stage { grid-column:1; grid-row:1; }.candidate-profile { grid-column:1; grid-row:2; margin:4px 0 0; padding:7px 10px; max-height:104px; overflow:auto; }.candidate-profile h2 { font-size:17px; margin:2px 0; }.candidate-profile .profile-rank,.candidate-profile .profile-age { display:inline; font-size:11px; margin-right:8px; }.candidate-record summary { min-height:34px; }.candidate-record[open] { max-height:160px; }.candidate-record dl { grid-template-columns:1fr 1fr; gap:5px 8px; margin:8px 0 0; padding-top:8px; }.candidate-record>p { margin:4px 0; }.candidate-roster { grid-column:2; grid-row:1 / span 2; max-height:none; }.candidate-roster li button { padding:8px 5px; font-size:12px; gap:2px; }.candidate-roster li small { display:none; }.roster-tabs button { font-size:11px; }.selection-dialogue { margin:0 10px 10px; padding:11px 12px; max-height:34%; overflow:auto; }.selection-dialogue>p { font-size:13px; margin:7px 0 9px; }.selection-actions { display:grid; grid-template-columns:1fr 1fr; gap:6px; }.selection-actions button { font-size:12px; padding:6px 5px; }.speaker { font-size:12px; }.roster-empty { padding:8px; font-size:12px; } }

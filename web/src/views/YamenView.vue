@@ -1,13 +1,13 @@
 <template>
   <div class="scene-page" :style="{ '--bg': `url('${sceneUrl('prison')}')` }">
     <header class="topbar">
-      <router-link to="/palace" class="back">‹ 回紫禁城</router-link>
+      <router-link to="/palace?hall=dongdian" class="back">‹ 回东殿</router-link>
       <span class="title">衙门 · 司法</span>
       <EmperorStats />
       <MemorialDesk />
     </header>
     <div class="body">
-      <p class="tip">衙门场合 —— 查案审狱、大牢人犯、御史台派遣出差。天牢处置经朱批准奏后落档并推进一个时辰；查案与派遣御史为御批指引。</p>
+      <p class="tip">刑部收监和宫中见闻的案件在此候审。查案与天牢处置各耗一时辰，派遣御史即时办理。</p>
       <div v-if="notice" class="notice" :class="{ rejected: noticeKind === 'reject' }" role="status" aria-live="polite">
         <span>{{ notice }}</span>
         <button type="button" class="notice-x" aria-label="关闭提示" @click="notice=''">×</button>
@@ -17,16 +17,29 @@
         <button type="button" class="link-btn" @click="loadPrison">重新读取</button>
       </div>
       <div class="panel">
-        <div class="panel-head">查案 · 审狱 <span class="status-chip guide">御批指引</span></div>
-        <p class="row"><span>随从能力 ≥ 80 方可定罪；积案由御史督办。本折记查案御旨，不自动定罪或推进时辰。</span></p>
-        <div class="btns"><button class="abtn" @click="chajanOpen=true">查案</button></div>
+        <div class="panel-head">查案 · 审狱 <span class="status-chip">待查 {{ cases.length }} 案</span></div>
+        <p class="row"><span>能力 80 以上定罪，60 至 79 无果，低于 60 失败。每案每回合可查一次。</span></p>
+        <p v-for="p in prison.inquiries" :key="p.id" class="row">
+          <span>暗查 · {{ p.name }} · {{ p.crime }} · 定罪后收监</span>
+          <span v-if="p.finding">{{ p.investigator }}查案 · {{ p.finding }}{{ p.reviewed === prison.huihe ? '，下回合可复查' : '' }}</span>
+        </p>
+        <p v-if="innGuest && !loading" role="status" class="note">{{ innGuest.reason || '已点选随从 ' + innGuest.person.name + ' · ' + innGuest.person.id }}{{ !cases.length ? ' 眼下没有待查案件。' : '' }}</p>
+        <div class="btns"><button class="abtn" :disabled="!canInvestigate" @click="chajanOpen=true">查案</button>
+          <router-link class="abtn" to="/city?panel=inn">赴驿馆招随从</router-link>
+        </div>
+        <p v-if="!prison.investigators.length && !loading" class="note">尚无可办案的御史或随从。</p>
       </div>
-      <div class="panel">
-        <div class="panel-head">御史台 · 出差 <span class="status-chip guide">御批指引</span></div>
-        <p class="row"><span>遣御史出差赈灾或监工，三回合后回报。当前御批仅立差遣指引，不自动记出差回合。</span></p>
-        <div class="btns"><button class="abtn" @click="paiqianOpen=true">派遣御史</button></div>
+      <div ref="inspectionPanel" class="panel" tabindex="-1">
+        <div class="panel-head">御史台 · 出差 <span class="status-chip">{{ prison.inspection ? '在途' : '候旨' }}</span></div>
+        <InspectionStatus :order="prison.inspection" :outcome="prison.inspectionResult" :legacy="prison.report"
+                          :turn="prison.huihe" :sort="route.query.sort" :slot="game.active" />
+        <p v-if="!prison.inspection" class="row">赈灾增民心，监工兼顾治安。第三次月结回报。出差期间本人无法查案。</p>
+        <p v-if="linkedCity && !loading && !originCity" role="alert">原城已非本国属地、城号无效或存档已切换，请回地图重新选城。</p>
+        <p v-else-if="selectedCity" class="row">已选 {{ selectedCity.name }} · 城号 {{ selectedCity.id }} · 民心 {{ selectedCity.support }} · 治安 {{ selectedCity.security }}</p>
+        <div class="btns"><button class="abtn" :disabled="!canDispatch" @click="paiqianOpen=true">派遣御史</button>
+          <router-link class="abtn" :to="mapRoute">{{ linkedCity ? '返回地图' : '查阅城池' }}</router-link></div>
       </div>
-      <div class="panel">
+      <div ref="prisonPanel" class="panel">
         <div class="panel-head">天牢 · 人犯
           <span class="status-chip">{{ prison.prisoners.length }} / {{ prison.max }} 人</span>
         </div>
@@ -41,17 +54,26 @@
           <span class="pris-info">
             <span class="pris-top">
               <b class="pris-name">{{ p.name }}</b>
+              <span v-if="p.caseNo">第 {{ p.caseNo }} 案</span>
               <span class="pris-tag" :class="{ auto: p.state === 0 }">{{ sourceLabel(p.state) }}</span>
             </span>
+            <span v-if="p.finding" class="pris-meta">{{p.investigator}}查案 · {{p.finding}}</span>
             <span class="pris-meta">{{ p.crime || '罪名未录' }}<template v-if="crimeOf(p)"> · {{ crimeOf(p).xingfa }}</template>
               · {{ sentenceLabel(p) }}<template v-if="p.zhiwu"> · 原任 {{ p.zhiwu }}</template></span>
           </span>
           <span class="pris-btns">
             <button class="abtn sm" @click="openFan('fanren_shifang', p, '开释')">开释</button>
-            <button class="abtn sm" @click="openFan('fanren_zhemo', p, '用刑')">用刑</button>
+            <button class="abtn sm" :disabled="p.punished" @click="openFan('fanren_zhemo', p, '用刑')">{{ p.punished ? '本月已用刑' : '用刑' }}</button>
             <button class="abtn sm danger" @click="openFan('fanren_chusi', p, '正法')">正法</button>
           </span>
         </div>
+        <details v-if="prison.archive?.length" class="executed">
+          <summary>案卷沿革（{{ prison.archive.length }} 案）</summary>
+          <details v-for="entry in prison.archive" :key="entry.number" class="case-log">
+            <summary>第 {{ entry.number }} 案 · {{ entry.name }}（名籍 {{ entry.person }}） · {{ entry.crime || '罪名未录' }} · {{ entry.closed ? '已结' : '在押' }}</summary>
+            <ol><li v-for="(event, i) in entry.events" :key="i">第 {{ event.turn }} 回合 · {{ event.text }}</li></ol>
+          </details>
+        </details>
         <details v-if="prison.executed.length" class="executed">
           <summary>已正法名册（{{ prison.executed.length }}）</summary>
           <div v-for="p in prison.executed" :key="p.id" class="executed-row">
@@ -103,25 +125,37 @@
         <p class="note">{{ fanNote }}</p>
       </DirectAction>
 
-      <DirectAction v-model="chajanOpen" title="衙门 · 查案（御批指引）" :build-intent="buildChajan" @settled="onSettled">
-        <div class="da-row"><span class="da-k">事由</span><span>御史台核阅积案、勘问人证</span></div>
-        <p class="note">当前案卷尚待游戏内事件展开，本版不伪造案号。朱批后仅立“查案”御旨，不自动定罪、不推进时辰。</p>
+      <DirectAction v-model="chajanOpen" title="衙门 · 查案" :build-intent="buildChajan" @settled="onSettled">
+        <label class="da-row"><span class="da-k">案卷</span>
+          <select class="sel" v-model="caseId"><option v-for="p in cases" :key="p.id" :value="p.id">{{p.name}} · {{p.crime}}{{ p.state == null ? ' · 暗查' : ' · 在押' }}</option></select>
+        </label>
+        <label class="da-row"><span class="da-k">经办</span>
+          <select class="sel" v-model="investigator" :disabled="!!innGuest"><option v-for="a in prison.investigators" :key="a.id" :value="a.id">{{a.job}} · {{a.name}} · {{a.id}} · 能力 {{a.skill}}</option></select>
+        </label>
+        <p class="note">能力取智力加半数政治，有专门能力值则以该值为准。定罪后仍由陛下裁处。</p>
       </DirectAction>
-      <DirectAction v-model="paiqianOpen" title="御史台 · 派遣出差（御批指引）" :build-intent="buildPaiqian" @settled="onSettled">
+      <DirectAction :key="game.active" v-model="paiqianOpen" title="御史台 · 派遣出差" :build-intent="buildPaiqian" @settled="onSettled">
+        <label class="da-row"><span class="da-k">城池</span>
+          <select class="sel" v-model="cityId"><option v-for="c in prison.cities" :key="c.id" :value="c.id">{{c.name}} · 城号 {{c.id}} · 民心 {{c.support}} · 治安 {{c.security}}</option></select>
+        </label>
         <div class="da-row"><span class="da-k">差事</span>
           <span class="picklist">
             <button v-for="o in ['赈灾','监工']" :key="o" class="pick" :class="{on:pqOp===o}"
                     type="button" @click="pqOp=o">{{o}}</button>
           </span></div>
-        <div class="da-row"><span class="da-k">期限</span><span>三回合后回报差事结果</span></div>
-        <p class="note">当前御批只生成派遣指引，不自动写入出差状态，也不推进时辰。</p>
+        <div class="da-row"><span class="da-k">期限</span><span>第三次月结回报差事结果</span></div>
+        <p class="note">赈灾增加 8 民心，监工增加 3 民心和 5 治安，上限 100。办成功勋 +10，城池易主或御史离任则撤差。</p>
       </DirectAction>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
+import { useRoute } from 'vue-router'
+import { cityQuery, matchCity } from '../inspection'
+import { innChoice } from '../inn'
+import InspectionStatus from '../components/InspectionStatus.vue'
 import MemorialDesk from '../components/MemorialDesk.vue'
 import EmperorStats from '../components/EmperorStats.vue'
 import DirectAction from '../components/DirectAction.vue'
@@ -130,13 +164,38 @@ import { sceneUrl, getJSON, portraitCandidates } from '../api'
 import { useGameSession } from '../game-session'
 
 const game = useGameSession()
+const route = useRoute()
+const prisonPanel = ref(null)
+const inspectionPanel = ref(null)
+onMounted(() => {
+  if (route.query.panel === 'prison') prisonPanel.value?.scrollIntoView({block:'start'})
+  if (route.query.panel === 'inspection') inspectionPanel.value?.focus()
+})
 const chajanOpen = ref(false), paiqianOpen = ref(false)
 const pqOp = ref('赈灾')
-const buildChajan = () => ({ action:'chajan', agent:'yushi', rationale:'命御史台核阅积案' })
-const buildPaiqian = () => ({ action:'paiqian_yushi', agent:'yushi', op:pqOp.value, rationale:'遣御史出差'+pqOp.value })
+const cityId = ref(null), caseId = ref(null), investigator = ref(null)
+const innGuest = computed(() => innChoice(route.query, game.active, prison.value.investigators, prison.value.away))
+const canInvestigate = computed(() => !loading.value && !loadError.value && cases.value.some(a => a.id === caseId.value)
+  && prison.value.investigators.some(a => a.id === investigator.value)
+  && (!innGuest.value || innGuest.value.person?.id === investigator.value))
+const buildChajan = () => canInvestigate.value ? { action:'chajan', target_role:caseId.value,
+  case_no:cases.value.find(p => p.id === caseId.value)?.caseNo ?? null,
+  investigator:investigator.value, agent:'yushi', rationale:'命御史台核阅积案' } : null
+const linkedCity = computed(() => route.query.panel === 'inspection' && route.query.city != null)
+const originCity = computed(() => matchCity(prison.value.cities, route.query, game.active))
+const selectedCity = computed(() => prison.value.cities.find(c => c.id === cityId.value))
+const canDispatch = computed(() => !loading.value && !loadError.value && !prison.value.inspection && !!selectedCity.value
+  && (!linkedCity.value || !!originCity.value))
+const mapRoute = computed(() => ({ path: '/map', query: linkedCity.value
+  ? cityQuery(route.query.city, route.query.sort, route.query.slot) : {} }))
+function buildPaiqian() {
+  if (!canDispatch.value) throw new Error('请重新核对目标城和御史差遣。')
+  return { action:'paiqian_yushi', city_id:cityId.value, agent:'yushi', op:pqOp.value,
+    rationale:'遣御史赴' + selectedCity.value.name + '（城号 ' + cityId.value + '）' + pqOp.value }
+}
 
 /* ── 天牢 ── */
-const prison = ref({ prisoners: [], executed: [], crimes: [], candidates: [], max: 20, huihe: null })
+const prison = ref({ cities: [], investigators: [], inquiries: [], prisoners: [], executed: [], crimes: [], candidates: [], max: 20, huihe: null })
 const shouyaOpen = ref(false), syRole = ref(null), syCrime = ref(0)
 const fanOpen = ref(false), fanAct = ref(''), fanTarget = ref(null), fanLabel = ref('')
 const fanNote = ref('')
@@ -145,6 +204,7 @@ const loading = ref(false), loadError = ref('')
 const notice = ref(''), noticeKind = ref('approve')
 let refreshSeq = 0
 
+const cases = computed(() => [...prison.value.inquiries, ...prison.value.prisoners].filter(p => p.finding !== '定罪' && p.reviewed !== prison.value.huihe))
 const pickedCandidate = computed(() => prison.value.candidates.find(c => c.id === syRole.value) || null)
 const candidateMatchCount = computed(() => filteredCandidates().length)
 const candidateOptions = computed(() => filteredCandidates().slice(0, 60))
@@ -186,6 +246,7 @@ function sourceLabel(state) {
 
 function sentenceLabel(p) {
   if (!p) return '—'
+  if (p.returnToPalace) return '宫中案卷，开释后回宫'
   if (p.left == null) return '刑期未记'
   if (p.state === 10) {
     return p.left <= 0
@@ -204,13 +265,23 @@ async function loadPrison() {
     if (seq !== refreshSeq) return
     if (!j || j.ok === false || j.error) throw new Error(j?.reason || j?.error || '天牢名册读取失败')
     prison.value = {
+      cities: j.cities || [], investigators: j.investigators || [], inspection: j.inspection, report: j.report, inspectionResult: j.inspectionResult,
+      away: j.away,
       prisoners: Array.isArray(j.prisoners) ? j.prisoners : [],
+      archive: Array.isArray(j.archive) ? j.archive : [],
+      inquiries: Array.isArray(j.inquiries) ? j.inquiries : [],
       executed: Array.isArray(j.executed) ? j.executed : [],
       crimes: Array.isArray(j.crimes) ? j.crimes : [],
       candidates: Array.isArray(j.candidates) ? j.candidates : [],
       max: Number.isFinite(j.max) ? j.max : 20,
       huihe: j.huihe ?? null,
     }
+    if (cityId.value == null && !paiqianOpen.value) {
+      cityId.value = (linkedCity.value ? originCity.value : prison.value.cities[0])?.id ?? null
+    } else if (!selectedCity.value) cityId.value = null
+    if (!cases.value.some(row => row.id === caseId.value)) caseId.value = cases.value[0]?.id ?? null
+    if (innGuest.value) investigator.value = innGuest.value.person?.id ?? null
+    else if (!prison.value.investigators.some(a => a.id === investigator.value)) investigator.value = prison.value.investigators[0]?.id ?? null
     if (!prison.value.candidates.some(c => c.id === syRole.value)) syRole.value = null
     if (!prison.value.crimes.some(c => c.id === syCrime.value)) syCrime.value = prison.value.crimes[0]?.id ?? 0
   } catch (e) {
@@ -222,14 +293,14 @@ async function loadPrison() {
 }
 
 function buildShouya() {
-  if (!syRole.value || !prison.value.crimes.some(c => c.id === syCrime.value)) return null
+  if (syRole.value == null || !prison.value.crimes.some(c => c.id === syCrime.value)) return null
   return { action: 'fanren_shouya', agent: 'taijian', target_role: syRole.value,
            crime_id: syCrime.value, rationale: '下狱问罪' }
 }
 
 function openFan(act, p, label) {
   fanAct.value = act; fanTarget.value = p; fanLabel.value = label
-  fanNote.value = act === 'fanren_shifang' ? '下旨免去其罪，即日开释（原任官职者复职）。'
+  fanNote.value = act === 'fanren_shifang' ? (p.returnToPalace ? '即日开释，恢复原妃位并回宫。' : '下旨免去其罪，即日开释（恢复朝臣身份，原职须赴吏部另行任命）。')
     : act === 'fanren_zhemo' ? '命狱监用刑：忠诚/野心各 -3，同一人一月一次。'
     : '狱监将其就地正法，不可再释。'
   fanOpen.value = true
@@ -237,6 +308,7 @@ function openFan(act, p, label) {
 
 const buildFan = () => fanTarget.value
   ? { action: fanAct.value, agent: 'yushi', target_role: fanTarget.value.id,
+      case_no: fanTarget.value.caseNo ?? null,
       rationale: `天牢${fanLabel.value}：${fanTarget.value.name}` }
   : null
 
@@ -252,7 +324,6 @@ function describeSettlement(applied) {
   const parts = [main]
   if (settlement?.['时辰']) parts.push(`时辰：${settlement['时辰']}`)
   if (settlement?.['跨天']) parts.push(settlement['跨天'])
-  else if (['chajan', 'paiqian_yushi'].includes(applied?.action)) parts.push('御批指引不自动推进时辰')
   return parts.join(' · ')
 }
 
@@ -268,11 +339,22 @@ async function onSettled(ev) {
   await loadPrison()
 }
 
-watch(() => [game.active, game.activeSave?.rev], loadPrison, { immediate: true })
+watch(() => [game.active, route.query.city, route.query.panel, route.query.follower, route.query.name, route.query.slot], () => {
+  chajanOpen.value = false
+  fanOpen.value = shouyaOpen.value = false
+  fanTarget.value = null
+  investigator.value = caseId.value = null
+  paiqianOpen.value = false
+  cityId.value = null
+  loadPrison()
+}, { immediate: true })
+watch(() => game.activeSave?.rev, loadPrison)
 </script>
 
 <style scoped>
-.scene-page { height: 100vh; display: flex; flex-direction: column;
+.case-log { padding: .45rem .6rem; overflow-wrap: anywhere; line-height: 1.7; }
+.case-log summary { cursor: pointer; }
+.scene-page { height: 100%; min-height: 0; display: flex; flex-direction: column;
   color: var(--ink); font-family: var(--font-song, "STSong", serif); }
 
 .topbar { display: flex; align-items: center; gap: 1rem; padding: .5rem 1.2rem; }

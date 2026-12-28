@@ -28,8 +28,11 @@
 """
 from __future__ import annotations
 
+import math
 import os
+import re
 import sys
+from collections import Counter
 from copy import deepcopy
 from functools import partial
 from typing import Any, Callable
@@ -80,6 +83,49 @@ def _val_money(state_provider: StateProvider | None = None):
     return _uim(state_provider).get("money")
 
 
+def _val_military_budget(state_provider: StateProvider | None = None):
+    """军费只计本月京兵与军团，调用月结支出函数，排除工匠、俸禄和宫费。"""
+    import economy
+
+    deep = _deep(state_provider) or {}
+    uim = deep.get("UserInfoManager") or {}
+    money, capital = uim.get("money"), uim.get("jundui")
+    groups = deep.get("userjunTuan")
+
+    def number(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    def troop_count():
+        if not isinstance(groups, list):
+            return None
+        count = 0
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("junTuanMap"), list):
+                return None
+            for entry in group["junTuanMap"]:
+                data = entry.get("data") if isinstance(entry, dict) else None
+                troops = data.get("jundui") if isinstance(data, dict) else None
+                if type(troops) is not int or troops < 0:
+                    return None
+                count += troops
+        return count
+
+    army = troop_count()
+    if type(capital) is not int or capital < 0:
+        capital = None
+    fields = ["国库现银" + (f"{money}两" if number(money) else "未载"),
+              "在京兵额" + (f"{capital}人" if capital is not None else "未载"),
+              "军团兵额" + (f"{army}人" if army is not None else "未载")]
+    allowance = uim.get("junfei_er_pay", 0)
+    if capital is None or army is None or not number(allowance):
+        fields.append("军费资料不全，暂不能核算")
+    else:
+        cost = economy.zhi_chu({"userjunTuan": groups},
+                               {"jundui": capital, "junfei_er_pay": allowance}, {})
+        fields.append(f"按现有兵额估算每月军费{cost}两")
+    return "，".join(fields) + "。"
+
+
 def _val_huangwei(state_provider: StateProvider | None = None):
     return _uim(state_provider).get("huangwei")
 
@@ -125,6 +171,7 @@ def _val_role_count(state_provider: StateProvider | None = None):
 # 最大值用于 sanity check —— 超出即判为数据异常，不返回
 FIELDS = {
     "国库现银": ("国库现银", _val_money, "两", 1, 10 ** 12),
+    "军费":     ("军费",     _val_military_budget, "", None, None),
     "皇威":     ("皇威",     _val_huangwei, "", 0, 100000),
     "人口":     ("人口",     _val_renkou, "人", 1, 10 ** 11),
     "年月":     ("年月",     _val_year, "", None, None),   # 字符串，不做数值校验
@@ -212,6 +259,7 @@ def query_roster(name: str = "", *,
 
     if name:
         hit = [r for r in rows if name in str(r.get("name"))]
+        hit.sort(key=lambda row: row.get("name") != name)
         if not hit:
             # 兜底：按官职名检索（模型常拿「丞相」「兵部尚书」当人名来查，
             # 实测白耗两轮工具且回「查无此人」，反把活人说成不存在）。
@@ -269,34 +317,48 @@ def list_offices(top: int = 12, *,
     return out
 
 
+def royal_names_to_confirm(deep, names):
+    """口谕须以完整原始名籍消歧，不能因另一人离场或无资格就替陛下选人。"""
+    roles = ((deep or {}).get("roleManagr") or {}).get("dataMap") or []
+    counts = Counter(r["name"] for r in roles if isinstance(r, dict)
+                     and isinstance(r.get("name"), str) and r["name"])
+    return sorted({name for name in names if isinstance(name, str) and counts[name] > 1})
+
+
 def query_zongren(name: str = "", teacher: str = "", affair: str = "", *,
-                  state_provider: StateProvider | None = None) -> dict:
-    """宗人府只读名册，择师与立储资格复用正式动作校验。"""
+                  child_id: int | None = None, state_provider: StateProvider | None = None) -> dict:
+    """宗人府只读名册，礼单、择师与立储资格复用正式动作规则。"""
     import actions
 
     if not isinstance(name, str) or not isinstance(teacher, str):
         return {"错误": "请以姓名查询皇嗣或师傅"}
-    if affair not in ("", "择师", "立储"):
-        return {"错误": "宗室事务可查择师或立储"}
+    if child_id is not None and (type(child_id) is not int or child_id < 0):
+        return {"错误": "请核对皇嗣编号"}
+    if affair not in ("", "择师", "立储", "礼仪"):
+        return {"错误": "宗室事务可查择师、立储或礼仪"}
     deep = _deep(state_provider)
     children = actions.zongren_children(deep)
     teachers = actions.zeshi_teachers(deep)
     roles = ((deep or {}).get("roleManagr") or {}).get("dataMap") or []
+    if child_id is not None and sum(isinstance(r, dict) and r.get("id") == child_id for r in roles) != 1:
+        return {"错误": "皇嗣编号有变，请重新读取名册。"}
     identities = actions._load_table("cd_positions__shenfen.json")
     type_names = {3: "皇子", 7: "公主", 90: "养子", 150: "养女",
                   50: "皇孙", 51: "皇孙女", 52: "皇外孙", 53: "皇外孙女"}
     rows = []
     for child in children:
+        if child_id is not None and (child["id"] != child_id or (name and name != child.get("name"))):
+            continue
         if name not in str(child.get("name") or ""):
             continue
         teacher_id = actions._num(child.get("taifuId"))
-        current = [role for role in roles if isinstance(role, dict)
-                   and type(role.get("id")) is int and role["id"] == teacher_id]
         master = "尚未延师"
         if type(teacher_id) is int and teacher_id >= 0:
-            master = (current[0]["name"] if len(current) == 1
-                      and actions.role_present(current[0]) and current[0].get("type") == 1
-                      else "师傅名籍待核")
+            mentor = actions.royal_story.current_teacher(deep, child)
+            if mentor:
+                master = mentor["name"]
+            else:
+                master = "师傅名籍待核"
         teaching_reason = actions.zeshi_reason(child, deep)
         can_crown, crown_reason = actions._validate_lichu({"target_role": child["id"]}, deep)
         identity = identities.get(actions._num(child.get("shenfen"))) or {}
@@ -305,17 +367,43 @@ def query_zongren(name: str = "", teacher: str = "", affair: str = "", *,
         rows.append({"id": child["id"], "姓名": child.get("name"),
                      "身份": identity.get("name") or type_names.get(child.get("type"), "宗室"),
                      "年龄": child.get("age"), "培养": child.get("peiyang"),
+                     "礼单": actions.royal_story.snapshot(deep, child),
                      "师傅": master, "择师": teaching_reason or "可择师",
                      "立储": "可立储" if can_crown else str(crown_reason)})
-    if affair:
+    if affair == "礼仪":
+        rows = [row for row in rows if row["礼单"]["events"]]
+    elif affair:
         rows = [row for row in rows if row[affair] == f"可{affair}"]
+    if name:
+        rows.sort(key=lambda row: row["姓名"] != name)
     available = [person for person in teachers if teacher in str(person.get("name") or "")]
+    names = [row["姓名"] for row in rows[:20]] + [t.get("name") for t in available[:20]]
     return {"在册皇嗣": len(children), "匹配皇嗣": len(rows), "皇嗣": rows[:20],
             "可聘师傅总数": len(teachers), "匹配师傅": len(available),
             "可聘师傅": [{"id": person["id"], "姓名": person.get("name"),
                            "智力": person.get("zhili"), "武力": person.get("wuli"),
                            "道德": person.get("daode")} for person in available[:20]],
-            "办理说明": "资格按本轮存档核验，拟案须御批后重新校验并办理。"}
+            "同名须核对": royal_names_to_confirm(deep, names),
+            "办理说明": "同名请到宗人府核对人选。只问不拟，具名明示一项才呈案，御批时重验当下资格与礼单。"}
+
+
+def verify_heir_question(question, deep):
+    """宗人府点名核对编号与全名。查档不受名册分页影响，也不赋予同名口谕拟案权。"""
+    if "皇嗣编号" not in question:
+        return ""
+    records = re.findall(r"皇嗣编号\s*([0-9]{1,16})\s*[（(]([^（）()\n]+)[）)]", question)
+    if not records or len(records) != question.count("皇嗣编号") or len(records) > 2:
+        return "请从宗人府名册选取一至两位皇嗣，同时核对编号和全名。"
+    lines = []
+    for rid, name in records:
+        facts = query_zongren(name=name, child_id=int(rid), state_provider=lambda: deep)
+        rows = facts.get("皇嗣") or []
+        if len(rows) != 1:
+            return "皇嗣编号与姓名未能在当前玉牒中核实，请重新读取宗人府名册。"
+        row = rows[0]
+        training = "未载" if row["培养"] is None else str(row["培养"])
+        lines.append(f"皇嗣编号{rid}（{name}），{row['身份']}，培养{training}，{row['立储']}。")
+    return "臣据本轮玉牒核实。" + "".join(lines) + "册立须另行拟案，御批时重核资格。"
 
 
 # ============================================================
@@ -328,7 +416,8 @@ def build_tools(state_provider: StateProvider | None = None, *, role_id=None) ->
         Tool(
             name="get_fact",
             description=(
-                "查询当前存档实数（国库现银/皇威/人口/年月/时辰/体力/回合/角色总数）。"
+                "查询当前存档实数（国库现银/军费/皇威/人口/年月/时辰/体力/回合/角色总数）。"
+                "军费同时提供国库现银、京兵及军团兵额和月费估算。"
                 "**凡陛下问及具体数字或时间，必须先调用本工具取得准确值**，"
                 "严禁凭记忆或推测作答，严禁推诿说「须查户部账册」。"
             ),
@@ -375,14 +464,17 @@ def build_tools(state_provider: StateProvider | None = None, *, role_id=None) ->
     if role_id == "shiguan":
         tools.append(Tool(
             name="query_zongren",
-            description="查询宗人府在世皇嗣的身份、年龄、培养、现任师傅、择师和立储资格，"
+            description="查询宗人府在世皇嗣的身份、年龄、培养、现任师傅、择师和立储资格、礼单及已办记录，"
                         "同时列可聘的赋闲朝臣。按name查皇嗣，按teacher查可聘师傅，"
                         "每类最多20人，返回匹配总数，缺项须照实说明未载。"
-                        "皇嗣教养与师承问题须先调用本工具，拟办另调check_action候御批。",
+                        "礼单的events列出当下事项op与选项choices，history为已办记录。"
+                        "同名请先核对，问话不拟案。具名口谕须另调check_action候御批。",
             parameters={"type": "object", "properties": {
                 "name": {"type": "string", "description": "皇嗣姓名或片段，省略则查名册首页"},
+                "child_id": {"type": "integer", "minimum": 0,
+                             "description": "宗人府所选皇嗣编号，同时传入name时须与全名相符。仅供查证。"},
                 "teacher": {"type": "string", "description": "可聘师傅姓名或片段，省略则查候选首页"},
-                "affair": {"type": "string", "enum": ["", "择师", "立储"],
+                "affair": {"type": "string", "enum": ["", "择师", "立储", "礼仪"],
                            "description": "只查当前可办理某事务的皇嗣，省略则查全部"}},
                 "required": []},
             handler=partial(query_zongren, state_provider=state_provider)))
@@ -402,6 +494,10 @@ def build_action_tool(role_id, state_provider: StateProvider | None = None) -> T
         ok, detail = actions.validate(proposed, state)
         if not ok:
             return {"可拟办": False, "原因": detail}
+        if proposed["action"] in ("zeshi", "lichu", "royal_rite"):
+            names = royal_names_to_confirm(state, [proposed.get("target_name"), proposed.get("teacher_name")])
+            if names:
+                return {"可拟办": False, "原因": "、".join(names) + "有同名记录，请到宗人府核对具体人选。"}
         phase_cost = 4 if proposed["action"] == "shuiyitian" else int(
             proposed["action"] in actions.TIME_COST)
         result = {"可拟办": True, "拟案": proposed, "耗时段数": phase_cost,

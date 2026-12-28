@@ -26,7 +26,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .llm import LLMClient, LLMError
+from .llm import FallbackLLM, GenerationCancelled, LLMClient, LLMError, response_mode
 
 
 @dataclass
@@ -71,6 +71,7 @@ class ToolRun:
     completion_tokens: int = 0
     error: str = ""                                  # 非空表示调用失败
     raw_messages: list = field(default_factory=list)
+    mode: str = ""
 
     @property
     def total_tokens(self) -> int:
@@ -92,7 +93,7 @@ def run_with_tools(client: LLMClient,
                    max_rounds: int = 4,
                    temperature: float = 0.7,
                    verbose: bool = False,
-                   on_event=None) -> ToolRun:
+                   on_event=None, cancelled=None) -> ToolRun:
     """带工具的对话循环。
 
     流程：
@@ -112,21 +113,43 @@ def run_with_tools(client: LLMClient,
     run = ToolRun()
     msgs = [dict(m) for m in messages]
     em = on_event
+    streamed = False
+
+    def check_stop():
+        if cancelled is not None and cancelled():
+            raise GenerationCancelled("已停止生成")
+
+    def emit_delta(text):
+        nonlocal streamed
+        check_stop()
+        streamed = True
+        em({"type": "delta", "text": text})
+        check_stop()
+
+    def reset():
+        nonlocal streamed
+        if streamed and em is not None:
+            em({"type": "reset"})
+        streamed = False
 
     for r in range(max_rounds):
         run.rounds = r + 1
         try:
+            check_stop()
             if em is not None:
+                extra = {"on_reset": reset} if isinstance(client, FallbackLLM) else {}
                 resp = client.stream(
                     msgs, temperature=temperature, tools=schemas,
-                    on_delta=lambda t: em({"type": "delta", "text": t}))
+                    on_delta=emit_delta, **extra)
             else:
                 resp = client.chat(msgs, temperature=temperature, tools=schemas)
-        except LLMError as e:
-            run.error = str(e)
-            run.text = f"[LLM 调用失败] {e}"
+            check_stop()
+        except (LLMError, TimeoutError, ConnectionError) as e:
+            reset()
+            run.error = str(e) or type(e).__name__
             return run
 
+        run.mode = response_mode(client, resp)
         run.prompt_tokens += resp.prompt_tokens
         run.completion_tokens += resp.completion_tokens
 
@@ -140,7 +163,7 @@ def run_with_tools(client: LLMClient,
 
         # 工具轮若混有正文（少见），已流出的文字作废，前端需丢弃
         if resp.text and em is not None:
-            em({"type": "reset"})
+            reset()
 
         # 把 assistant 的 tool_call 消息入栈
         msgs.append({
@@ -175,8 +198,7 @@ def run_with_tools(client: LLMClient,
             })
     else:
         # 超出轮数仍未结束
-        if not run.text:
-            run.text = "[超出工具调用轮数上限]"
+        run.error = "超过工具调用轮数上限，请重试"
 
     run.raw_messages = msgs
     return run

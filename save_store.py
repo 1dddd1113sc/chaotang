@@ -299,15 +299,26 @@ def save(slot: str, arch: dict, label: str = "", op: str = "",
     if cur:                                # 覆盖前留快照
         _make_snapshot(slot, cur, op=op)
 
+    # 普通写入后仍可复核待批折。回退、重开或整档导入后，即使槽名和人选相同，
+    # 旧折也不能随页面刷新而重新生效。老档沿用空值，直至第一次重置。
+    epoch = (cur or {}).get("approval_epoch")
+    if not cur or op in ("new_game", "import") or op.startswith("rollback:"):
+        epoch = uuid.uuid4().hex
     doc = {
         "schema_version": SCHEMA_VERSION,
         "slot": slot,
         "rev": cur_rev + 1,
+        "approval_epoch": epoch,
         "saved_at": time.time(),
         "label": label or label_of(arch),
         "arch": arch,
         "op_log": ((cur or {}).get("op_log") or [])[-OP_LOG_MAX:],
     }
+    # 无编号旧折只存了拟办时间。保留最后一次重置时间，避免操作日志滚动后旧折重新生效。
+    if cur and epoch != cur.get("approval_epoch"):
+        doc["approval_reset_at"] = doc["saved_at"]
+    elif cur and "approval_reset_at" in cur:
+        doc["approval_reset_at"] = cur["approval_reset_at"]
     entry = {"rev": doc["rev"], "op": op, "t": doc["saved_at"]}
     if note:
         entry["note"] = note
@@ -318,7 +329,9 @@ def save(slot: str, arch: dict, label: str = "", op: str = "",
     return doc
 
 
-def rollback(slot: str = DEFAULT_SLOT, name: str | None = None) -> dict:
+@_serialized_write
+def rollback(slot: str = DEFAULT_SLOT, name: str | None = None, *,
+             expect_rev: int | None = None) -> dict:
     """回滚到快照（默认最近一份）。rev 继续递增，不回退编号。"""
     rows = snapshots(slot)
     if not rows:
@@ -335,7 +348,7 @@ def rollback(slot: str = DEFAULT_SLOT, name: str | None = None) -> dict:
         snap = json.load(stream)
     old = migrate(snap["doc"])
     return save(slot, old["arch"], label=old.get("label") or "",
-                op=f"rollback:{target['name']}")
+                op=f"rollback:{target['name']}", expect_rev=expect_rev)
 
 
 # ============================================================
@@ -451,6 +464,7 @@ def clear_cache() -> None:
 # 删档（G 项）
 # ============================================================
 
+@_serialized_write
 def delete(slot: str, *, confirm: bool = False,
            keep_snapshots: bool = False) -> dict:
     """删掉一个存档槽（档文件 + 快照目录 + 缓存 + 活动档指针）。
@@ -544,9 +558,21 @@ def apply_intents(slot: str = DEFAULT_SLOT,
     if not doc:
         raise SaveError(f"档位 {slot} 不存在")
     cur_rev = int(doc.get("rev") or 0)
+    if any(it.get("_approval_id") and it.get("_approval_epoch") != doc.get("approval_epoch")
+           for it in intents):
+        raise SaveConflict("存档已回退或重建，旧奏折已失效，请驳回后重新拟办")
     if expect_rev is not None and int(expect_rev) != cur_rev:
-        raise SaveConflict(
-            f"存档已被改写（你基于 rev {expect_rev}，当前 rev {cur_rev}）")
+        reason = f"存档已被改写（你基于 rev {expect_rev}，当前 rev {cur_rev}）"
+        # 旧页仍须拒批，但能指出具体变更时，直接告知玩家哪位人选或官职已变。
+        orders = [it for it in intents if it.get("action") in ("appoint", "dismiss")]
+        if orders:
+            current = sd.decode_state(doc["arch"][data_key_of(doc["arch"])])
+            for order in orders:
+                valid, why = actions.VALIDATORS[order["action"]](dict(order), current)
+                if not valid:
+                    reason += f"。{why}"
+                    break
+        raise SaveConflict(reason)
 
     arch = doc["arch"]
     dk = data_key_of(arch)

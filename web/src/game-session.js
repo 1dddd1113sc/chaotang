@@ -1,10 +1,12 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { getJSON, subscribeEvents } from './api'
+import { getJSON, subscribeEvents } from './api.js'
 
 export const useGameSession = defineStore('game-session', () => {
   const slots = ref([]), active = ref(''), summary = ref({}), clock = ref({})
-  const health = ref(null), pending = ref(0), loading = ref(false), error = ref('')
+  const health = ref(null), loading = ref(false), error = ref('')
+  const pendingBatch = ref(null), reviewedId = ref('')
+  const pending = computed(() => (pendingBatch.value?.pending ? 1 : 0) + Number(pendingBatch.value?.queue || 0))
   const reports = ref([]), toast = ref(null), connected = ref(false)
   const activeSave = computed(() => slots.value.find(s => s.slot === active.value) || null)
   const emperor = computed(() => summary.value.皇帝 || {})
@@ -34,7 +36,8 @@ export const useGameSession = defineStore('game-session', () => {
       active.value = next
       summary.value = {}
       clock.value = {}
-      pending.value = 0
+      pendingBatch.value = null
+      reviewedId.value = ''
       toast.value = null
       restoreReports()
     }
@@ -54,7 +57,7 @@ export const useGameSession = defineStore('game-session', () => {
     summary.value = {}
     clock.value = {}
     health.value = null
-    pending.value = 0
+    pendingBatch.value = null
     reports.value = []
   }
   async function refresh(options = {}) {
@@ -89,7 +92,7 @@ export const useGameSession = defineStore('game-session', () => {
       if (val(0)?.summary) summary.value = val(0).summary
       if (val(1)?.ok) clock.value = val(1)
       else if (val(0)?.clock) clock.value = val(0).clock
-      if (val(2)) pending.value = (val(2).pending ? 1 : 0) + Number(val(2).queue || 0)
+      if (val(2)) pendingBatch.value = val(2)
       if (val(3)) health.value = val(3)
       const failed = results.some(r => r.status === 'rejected')
       error.value = failed ? '部分御案资料暂未更新，可重试。' : ''
@@ -101,6 +104,26 @@ export const useGameSession = defineStore('game-session', () => {
     } finally {
       if (pendingRefresh === current) pendingRefresh = null
       if (version === request) loading.value = false
+    }
+  }
+  // 固定本次呈阅的票据和底档。后台定时刷新不能把眼前的折子换成下一份。
+  async function readPending(slot = active.value) {
+    if (!await refresh({ force: true }) || !pendingBatch.value || activeSave.value?.rev == null) {
+      throw new Error('御案资料尚未更新，请重新读取。')
+    }
+    const { pending: head, queue } = pendingBatch.value
+    const intents = head?.intents?.length ? head.intents : head?.intent ? [head.intent] : []
+    if (head?.error) throw new Error(head.error)
+    if ((head || queue) && (!Array.isArray(intents) || !intents.length || intents.some(item => !item?.action))) {
+      throw new Error('未能取到待批奏折，请重新读取。')
+    }
+    if ((slot && active.value !== slot) || (head?.slot && head.slot !== active.value)
+        || intents.some(item => item._save_slot && item._save_slot !== active.value)) {
+      throw new Error('存档已切换，请关闭御案后重新进入。')
+    }
+    return {
+      slot: active.value, rev: activeSave.value.rev, queue: Number(queue || 0),
+      cards: intents.map(intent => ({ ...intent, slot: active.value, intent })),
     }
   }
   function markRead(key) {
@@ -154,5 +177,5 @@ export const useGameSession = defineStore('game-session', () => {
   }
   return { slots, active, activeSave, summary, emperor, clock, health, pending, loading, error,
     reports, unread, toast, connected, dateLabel, moneyLabel, loadSlots, refresh,
-    selectSlot, markRead, startEvents, stopEvents }
+    selectSlot, markRead, startEvents, stopEvents, readPending, reviewedId }
 })

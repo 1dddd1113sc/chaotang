@@ -58,8 +58,8 @@ def _specs():return manifest()['specs']
 def support_status(ctype):
     spec=_specs().get(str(ctype))
     if spec:return spec['kind']
-    inert=ROOT/'tmp/full-replica-cardfx/source-inert.json'
-    if inert.exists() and any(r['type']==ctype for r in json.loads(inert.read_text(encoding='utf-8'))):return 'source-inert'
+    # 下列三项由原表函数体核验。运行时不依赖可被清理的临时审计目录。
+    if ctype in (1718, 1924, 1928):return 'source-inert'
     return 'remaining'
 
 

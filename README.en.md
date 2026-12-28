@@ -27,6 +27,12 @@ This is the [`v0.1.0-pre.1` public technical preview](https://github.com/1dddd11
 
 > **Keywords**: AI-native games · multi-agent simulation · agent game engine · historical strategy · LLM games · human-in-the-loop · verifiable agents · local-first · open-source game engine
 
+## Character audiences
+
+Select a seat or address a minister by office. If two people share a name, choose their roster ID. Open the quick questions menu, review the prompt, then send it. Character profiles, encounter panels and conversation history can be folded away.
+
+The engine checks the active save, revision and person before answering. A successor has a separate draft. Quick questions read current facts, and proposals still require approval. Full play requires a [compatible data pack](docs/DATA_PACK.md). The [identity tests](tests/test_agent_person_identity.py) use synthetic records.
+
 ## The succession test
 
 Run the [public test](tests/test_public_smoke.py) with Python. No API key, game data pack, or player save required.

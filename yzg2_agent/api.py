@@ -151,9 +151,14 @@ def _role_lock(role_key: str) -> threading.Lock:
 
 
 def _agent_key(role_id, session_id: str) -> tuple:
-    import actions
     deep, src = _deep_state()
-    role = actions.canonical_agent(role_id, deep)
+    # 姓名须在随从府与名册的并集里唯一，不能先被动作层归到同名朝臣。
+    if isinstance(role_id, str) and role_id.strip().startswith('name:'):
+        from .persona import resolve
+        role = resolve(role_id, deep).key
+    else:
+        import actions
+        role = actions.canonical_agent(role_id, deep)
     from yzg2_agent.history_store import _dynasty
     # rev 每次落档都会变；会话按档位隔离，正常推进仍保留同一人物的上下文。
     source = re.sub(r"@rev\d+$", "", str(src))
@@ -248,6 +253,8 @@ def _city_economy() -> dict:
     if isinstance(followers, dict):
         followers = list(followers.values())
     visitors = []
+    available = {a["id"]: a for a in actions.investigators(deep) if a["job"] == "随从"}
+    away = actions.duty_absences(deep)
     for row in followers if isinstance(followers, list) else []:
         state = row.get("state") if isinstance(row, dict) else None
         if isinstance(state, str):
@@ -258,10 +265,20 @@ def _city_economy() -> dict:
             continue
         visitors.append({"id": row.get("id"), "name": row.get("name"),
                          "sex": row.get("sex"), "icon": _icon_url(_visitor_icon(row)),
-                         "culture": row.get("wenhua"), "intro": row.get("jianjie") or ""})
+                         "culture": row.get("wenhua"), "intro": row.get("jianjie") or "",
+                         "available": type(row.get("id")) is int and row["id"] in available
+                                      and available[row["id"]]["name"] == row.get("name"),
+                         "duty": away.get(row["id"]) if type(row.get("id")) is int else None})
     return {"ok": True, "source": source,
             "money": uim.get("money"), "warehouse": inventory,
             "inn": inn, "visitors": visitors}
+
+
+def _city_market() -> dict:
+    """东市货品与当前回购报价；纯读接口不创建市场库存或写存档。"""
+    deep, _source = _deep_state()
+    import actions
+    return actions.caimai_market(deep)
 
 
 def _icon_url(icon: str | None) -> str | None:
@@ -338,8 +355,14 @@ def _prison_state(deep: dict) -> dict:
     uim = (deep or {}).get("UserInfoManager") or {}
     dm = ((deep or {}).get("roleManagr") or {}).get("dataMap") or []
     huihe = _act._num(uim.get("huihe"))
-    rows, dead = [], []
+    rows, dead, inquiries = [], [], []
+    punished = _act.punished_this_month(deep)
     for r in dm:
+        case = _act.palace_inquiry(r) if isinstance(r, dict) else None
+        if case:
+            inquiries.append(dict(id=r['id'], name=r['name'], crime=case['crimeName'],
+                                  reviewed=case.get('reviewed'), finding=case.get('finding'),
+                                  investigator=case.get('investigator')))
         if not isinstance(r, dict) or r.get("type") != _act.ROLE_TYPE_FAN_REN:
             continue
         z = r.get("zuolao_data") or {}
@@ -349,6 +372,11 @@ def _prison_state(deep: dict) -> dict:
             "state": r.get("state"),
             "crime": z.get("crimeName") or "",
             "crime_id": z.get("type"),
+            "caseNo": z.get("caseNo"),
+            "returnToPalace": z.get('originType') == 2,
+            "finding": z.get("finding"), "reviewed": z.get("reviewed"),
+            "punished": r.get("id") in punished,
+            "investigator": z.get("investigator"),
             "stay": stay,
             "left": (int(stay) - int(huihe)) if isinstance(stay, (int, float)) else None,
             "zhiwu": r.get("zhiwu") or "",
@@ -364,11 +392,20 @@ def _prison_state(deep: dict) -> dict:
              "zhiwu": r.get("zhiwu") or "", "zhongcheng": r.get("zhongcheng")}
             for r in dm
             if isinstance(r, dict) and r.get("name")
-            and r.get("type") not in (_act.ROLE_TYPE_FAN_REN,)
+            and r.get("type") == 1 and not _act.office_block(deep, r)
             and r.get("state") in (0, None)]
     return {
         "huihe": huihe,
+        "investigators": _act.investigators(deep),
+        "away": _act.duty_absences(deep),
+        "cities": [{"id": c["id"], "name": c["name"], "support": c.get("_minxin", c.get("minxin", 0)),
+                    "security": c.get("zhian", 0)} for c in deep.get("cityMap") or []
+                   if isinstance(c, dict) and c.get("guishu") == 1 and c.get("name")],
+        "inspection": deep.get("inspection"), "report": deep.get("inspectionReport"),
+        "inspectionResult": deep.get("inspectionResult"),
         "prisoners": rows,
+        "archive": list(reversed(deep.get('prisonCases') or [])),
+        "inquiries": inquiries,
         "executed": dead,
         "crimes": _act._crime_table(),
         "max": _act.FANREN_MAX,
@@ -379,37 +416,60 @@ def _prison_state(deep: dict) -> dict:
 def _diplomacy_snapshot(deep: dict) -> list[dict]:
     """宣政殿外藩列表：按国家台账的真实国家 ID 槽位回显双边关系。"""
     import actions as _act
+    from diplomacy_cards import DiplomacyCards
 
+    effects = DiplomacyCards(deep or {})
     rows = []
     for country in (deep or {}).get("shiLiMap") or []:
         if not isinstance(country, dict) or not country.get("name"):
             continue
-        relation, favor = _act._diplomacy_relation_pair(deep, country)
+        pair = _act._relation_status(deep, country)
+        relation, favor = pair or (0, 0)
+        quote = effects.quote(country, relation, explain=True) if pair else {"error": "关系名册异常，暂不能办理"}
         trade = country.get("maoyi")
+        turns = [_act._city_int(v) for v in trade] if isinstance(trade, list) else []
         rows.append({
             "id": country.get("id"), "name": country.get("name"),
             "diyi": country.get("_diyi"), "waijiao": country.get("waijiao"),
             "touxiang": country.get("touxiang"), "suoyao": country.get("suoyao"),
             "suoYaoNum": country.get("suoYaoNum"),
             "relation": relation, "favor": favor,
-            "maoyi_count": len(trade) if isinstance(trade, list) else 0,
+            "maoyi_count": len(turns), "maoyi_left": max(turns, default=0),
+            "relation_huihe": country.get("relation_huihe") if relation else None,
+            "relation_valid": pair is not None, "diplomacy_cards": quote,
             "jundui": country.get("_jundui"),
             "effect_power": country.get("effect_power"),
         })
     return rows
 
 
+def _envoy_ledger(deep):
+    """从宣政殿所用的外交账册取数，不另抽取候见使臣。"""
+    lines = []
+    for row in _diplomacy_snapshot(deep):
+        if type(row['id']) is not int or row['id'] <= 1:
+            continue
+        relation = {1: '结盟', 2: '臣属'}.get(row['relation'], '普通往来')
+        entries = [row['name'], relation if row['relation_valid'] else '关系待核']
+        if row['waijiao']:
+            entries.append('本月已交涉')
+        if row['suoyao']:
+            entries.append('本月已索贡')
+        if row['maoyi_count']:
+            entries.append(f"在途商队 {row['maoyi_count']} 支")
+        lines.append(' · '.join(entries))
+    return '主簿记事 · 外藩往来\n' + ('\n'.join(lines) or '暂无外藩在册。')
+
+
 def _roster(q: str = "", page: int = 1, size: int = 20,
             role_types: "set[int] | None" = None) -> dict:
     deep, _src = _deep_state()
-    dm = ((deep or {}).get("roleManagr") or {}).get("dataMap") or []
-    uim = (deep or {}).get("UserInfoManager") or (deep or {}).get("InfoManager") or {}
-    followers = uim.get("suicong") if isinstance(uim, dict) else []
-    if isinstance(followers, dict):
-        followers = list(followers.values())
-    if isinstance(followers, list):
-        dm = list(dm) + followers
-    rows = [r for r in dm if isinstance(r, dict) and r.get("name")]
+    from collections import Counter
+    from . import persona, person_brief
+    rows = persona._rows(deep)
+    numbers = Counter(persona._role_id(r.get('id')) for r in rows)
+    rows = [r for r in rows if persona._name(r.get('name')) and
+            (rid := persona._role_id(r.get('id'))) is not None and numbers[rid] == 1]
     if role_types is not None:
         rows = [r for r in rows if r.get("type") in role_types]
     if q:
@@ -417,8 +477,9 @@ def _roster(q: str = "", page: int = 1, size: int = 20,
     total = len(rows)
     start = max(0, (page - 1) * size)
     items = [{
-        "id": r.get("id"),
-        "name": r.get("name"),
+        "id": persona._role_id(r.get('id')),
+        "name": persona._name(r.get('name')),
+        "title": person_brief.title(r),
         "guanzhi": r.get("guanzhi") or "",
         "zhiwu": r.get("zhiwu") or "",
         "origin": r.get("from"),
@@ -427,7 +488,8 @@ def _roster(q: str = "", page: int = 1, size: int = 20,
         "type": r.get("type"),
         "icon": _icon_url(r.get("icon")),
     } for r in rows[start:start + size]]
-    return {"total": total, "page": page, "size": size, "rows": items}
+    return {"total": total, "page": page, "size": size, "rows": items,
+            "source": _src, "save_rev": _source_revision(_src), "save_slot": _source_slot(_src)}
 
 
 # 无官职的固定人设位 → 立绘（`agents.py` 里 官职=None 的那些）。
@@ -472,10 +534,40 @@ def _candidate_title(deep, holder):
     return "待选秀女" if harem.candidate_status(deep, holder) == "pending" else "储秀美人"
 
 
+def _source_slot(source):
+    if str(source or "").startswith("save_store:"):
+        return str(source)[len("save_store:"):].split("@rev", 1)[0] or None
+    return None
+
+
+def _source_revision(source) -> int | None:
+    """Only authoritative store revisions participate in optimistic refreshes."""
+    match = re.search(r"@rev(\d+)$", str(source or ""))
+    return int(match.group(1)) if match else None
+
+
+def _audience_identity(role, deep):
+    """Return the actual role ID in one server-decoded snapshot, or None."""
+    import actions
+    if isinstance(role, str) and role in actions.PERMISSIONS:
+        import agents
+        office = agents.office_of(role)
+        return (agents.holder_of(deep, office, agents.role_type_of(role)) or {}).get("id") if office is not None else None
+    from . import persona
+    try:
+        resolved = persona.resolve(role, deep)
+    except SystemExit:
+        return None
+    return (resolved.find_holder(deep) or {}).get("id")
+
+
 def _role_card(role_id) -> dict:
     from yzg2_agent import persona as _p, bio as _b
+    from . import person_brief
     import harem
-    deep, _ = _deep_state()
+    deep, source = _deep_state()
+    source_slot = _source_slot(source)
+    card_revision = {"save_rev": _source_revision(source), "save_slot": source_slot}
     # 职位代号（chancellor/bingbu/taijian/...）先走 agents.AGENTS → 在位者 holder；
     # 这是召对页 /chat/bingbu 的入口，persona.resolve 只认 role:/name:/数字，不认职位代号。
     try:
@@ -494,27 +586,30 @@ def _role_card(role_id) -> dict:
             spec = _agents.AGENTS[aid]
             # 固定人设位（官职=None，如 shiguan）不是「空缺」，它有固定立绘与人设
             if not _agents.office_of(aid):
-                return {"key": aid, "role_name": spec.get("名号"),
+                return {**card_revision, "key": aid, "role_name": spec.get("名号"),
                         "id": None, "template": None, "alive": True,
                         "vacant": False, "bio": None,
                         "portrait": FIXED_PORTRAITS.get(aid),
                         "icon": FIXED_PORTRAITS.get(aid), "fixed": True,
-                        "type": None, "scene": "study"}
-            return {"key": aid, "role_name": spec.get("名号"),
+                        "type": None, "scene": "study", "prompts": person_brief.prompts(aid, None, deep)}
+            return {**card_revision, "key": aid, "role_name": spec.get("名号"),
                     "id": None, "template": None, "alive": False,
                     "vacant": True, "bio": None, "portrait": None, "icon": None}
         card = _b.bio_card(holder)
         icon = _icon_url(holder.get("icon"))
-        return {"key": aid, "role_name": holder.get("name") or _agents.AGENTS[aid].get("名号"),
+        return {**card_revision, "key": aid, "role_name": holder.get("name") or _agents.AGENTS[aid].get("名号"),
                 "id": holder.get("id"), "office": _agents.AGENTS[aid].get("名号"),
                 "template": None, "alive": True, "bio": card,
                 "profile": _role_profile(holder),
+                "prompts": person_brief.prompts(aid, holder, deep),
                 "portrait": icon, "icon": icon,
                 "type": holder.get("type"), "scene": "study"}
     try:
-        per = _p.resolve(role_id)
+        per = _p.resolve(role_id, deep)
+    except _p.AmbiguousPerson as exc:
+        return {"error": str(exc), "ambiguous": True, **card_revision}
     except SystemExit:
-        return {"error": "查无此人"}
+        return {"error": "查无此人", **card_revision}
     holder = per.find_holder(deep)
     card = _b.bio_card(holder) if holder else None
     icon = _icon_url(holder.get("icon")) if holder else None
@@ -527,12 +622,20 @@ def _role_card(role_id) -> dict:
         title = _candidate_title(deep, holder)
     elif rtype == 8:
         title = "驿馆来客" if holder and holder.get("from") == 42 else "随从"
-    return {"key": per.key, "role_name": per.role_name, "title": title,
+    if not holder:
+        return {"error": "此人已离场，请重新查阅名册。", **card_revision}
+    facts = person_brief.personal_facts(holder, deep)
+    if rtype in person_brief.ROYAL:
+        scene, title = 'study', facts['office']
+    elif title:
+        facts['office'] = title
+    return {**card_revision, "key": per.key, "role_name": per.role_name, "title": title or facts['office'],
+            "prompts": person_brief.prompts(per.key, holder, deep),
             "id": (holder or {}).get("id"),
             "template": getattr(per, "模板", None),
             "alive": holder is not None,
             "bio": card,
-            "profile": _role_profile(holder) if holder else None,
+            "profile": {**_role_profile(holder), **facts},
             "impression": harem.selection_impression(deep, holder) if holder else {},
             "visits": harem.selection_record(deep, holder).get("visits", 0) if holder else 0,
             "type": rtype, "origin": (holder or {}).get("from"), "scene": scene,
@@ -672,6 +775,7 @@ def _court() -> dict:
     返回项按官阶排定 slot（0-4，2 为居中首席），前端按 §5.3③ 公式定位。
     """
     import agents as _agents
+    from . import person_brief
     deep, src = _deep_state()
     # 站位：丞相居中，兵部/史官近侍，内廷/御史两侧
     slots = {"chancellor": 2, "bingbu": 1, "shiguan": 3,
@@ -703,13 +807,20 @@ def _court() -> dict:
             "id": holder.get("id"),
             "guanzhi": holder.get("guanzhi") or "",
             "portrait": portrait,
+            "prompts": ([] if not holder and office else
+                        person_brief.prompts(aid, holder or None, deep)),
             # 固定人设位（官职=None）没有「任职/空缺」概念，恒有立绘；
             # vacant 只对真官职位有意义（任职者死了/被罢才为 True）。
             "vacant": not holder and not fixed,
             "fixed": fixed,
         })
     out.sort(key=lambda x: x["slot"])
-    return {"court": out, "source": src}
+    revision = _source_revision(src)
+    source_slot = _source_slot(src)
+    for item in out:
+        item["save_rev"] = revision
+        item["save_slot"] = source_slot
+    return {"court": out, "source": src, "save_rev": revision, "slot": source_slot}
 
 
 # 场合=人：各场合在场者的职类归属（ROLE_TYPE 见 persona.py §职类）
@@ -783,8 +894,9 @@ def _scene_cast(scene: str) -> dict:
             "guanzhi": r.get("guanzhi") or "",
             "portrait": _icon_url(r.get("icon")),
             "profile": _role_profile(r),
-            "selection_status": status,
+            "selection_status": status, "pregnancy": r.get("huaiyun"),
             "impression": harem.selection_impression(deep, r),
+            "selection_story": harem.selection_story(deep, r) if status else harem.selection_record(deep, r).get('story'),
             "visits": harem.selection_record(deep, r).get("visits", 0),
             "last_visit": harem.selection_record(deep, r).get("last_visit"),
             "household": r.get("fuqin") if status else None,
@@ -795,6 +907,7 @@ def _scene_cast(scene: str) -> dict:
             "is_queen": r.get("type") == 4 and r.get("weifen") == 12,
             "holds_queen_seal": holds_seal,
             "queen_eligible": queen_eligible,
+            "queen_needs_seal": queen_reason == "现任皇后尚持册宝，请先收回诏册与宝印，再议改立",
             "queen_reason": "" if queen_eligible else str(queen_reason),
             "feihou_eligible": feihou_eligible,
             "feihou_reason": "" if feihou_eligible else str(feihou_reason),
@@ -930,41 +1043,11 @@ def _ensure_store() -> dict:
         return {"error": f"{type(e).__name__}: {e}"}
 
 
-def _clear_pending() -> None:
-    """批完即从御案撤下**当前这份**。
-
-    注意：**不去弹 QUEUE**。队列是 8439 老浮层"一次批一份"的缓冲，
-    新前端不走那条路（它收到的是 SSE 里的 staged，不读文件）；
-    把队列弹回 PENDING 只会让御案常年躺着一条玩家早已看过的旧折。
-    """
-    import world_edit as we
-    try:
-        with we.pend_mutex():
-            if os.path.exists(we.PENDING):
-                os.remove(we.PENDING)
-    except Exception:
-        try:
-            if os.path.exists(we.PENDING):
-                os.remove(we.PENDING)
-        except OSError:
-            pass
-
-
 def _pending_actions() -> dict:
-    import world_edit
-    doc = None
-    if os.path.exists(world_edit.PENDING):
-        try:
-            with open(world_edit.PENDING, encoding="utf-8") as f:
-                doc = json.load(f)
-        except Exception as e:
-            doc = {"error": f"暂存读取失败：{e}"}
-    queue_n = 0
-    qdir = world_edit.QUEUE
-    if os.path.isdir(qdir):
-        queue_n = len([x for x in os.listdir(qdir)
-                       if x.endswith(".json")])
-    return {"pending": doc, "queue": queue_n}
+    import save_store as ss
+    slot = ss.active_slot() or ss.DEFAULT_SLOT
+    rows = [d for _, d in _staged_rows() if d.get("slot", slot) == slot]
+    return {"pending": rows[0] if rows else None, "queue": max(0, len(rows) - 1)}
 
 
 def _proposal_for(agent: str, intent: dict, state: dict | None = None) -> dict | None:
@@ -1018,6 +1101,9 @@ def _stage_direct(body: dict, *, context: dict | None = None) -> dict:
     if body.get("expect_rev") is not None and body["expect_rev"] != doc.get("rev"):
         return {"ok": False, "conflict": True, "reason": "进度已更新，请重读名册后拟办"}
     state = sd_decode(doc)
+    from endgame import final_state
+    if final_state(state.get("UserInfoManager") or {}):
+        return {"ok": False, "slot": slot, "reason": "本档已终局，请回看史评、读取旧档或另开新局"}
     agent = intent["agent"] = actions.canonical_agent(agent, state)
     if context is not None:
         old_state = context.get("deep") or {}
@@ -1039,13 +1125,14 @@ def _stage_direct(body: dict, *, context: dict | None = None) -> dict:
                         "reason": "本轮拟办所报候选名籍不符，请重新传见"}
             intent["_candidate"] = identity
             intent.setdefault("target_name", previous["name"])
-        elif intent["action"] in ("zeshi", "lichu"):
+        elif (intent["action"] in ("zeshi", "lichu", "royal_rite", "appoint", "dismiss", "lianmeng")
+              or (intent["action"] == "waijiao" and intent.get("op") == "解除")):
             previous = deepcopy(intent)
             valid, reason = actions.VALIDATORS[intent["action"]](previous, old_state)
             if not valid:
                 return {"ok": False, "conflict": True, "slot": slot,
                         "reason": str(reason)}
-            binding = "_zeshi_pair" if intent["action"] == "zeshi" else "_royal_target"
+            binding = {"zeshi": "_zeshi_pair", "lichu": "_royal_target"}.get(intent["action"], "_order")
             intent[binding] = previous[binding]
     if intent["action"] not in actions.permissions_for(agent, state):
         return {"ok": False,
@@ -1059,6 +1146,7 @@ def _stage_direct(body: dict, *, context: dict | None = None) -> dict:
 
     # 落御案 pending（不 apply）——奏折卡片取这份去呈御览
     intent["_approval_id"] = uuid.uuid4().hex
+    intent["_approval_epoch"] = doc.get("approval_epoch")
     intent["_save_slot"] = slot
     intent["_proposer"] = actions.proposer_signature(agent, state)
     intent["_proposer_role"] = intent["_proposer"]["role"]
@@ -1066,8 +1154,12 @@ def _stage_direct(body: dict, *, context: dict | None = None) -> dict:
     if person:
         intent["_proposer_name"] = person.get("name")
     arch = doc["arch"]
-    we.stage_write(slot, arch, intent=intent, intents=[intent], queue=True,
-                   extras={"proposal": proposal} if proposal else None)
+    with ss.write_lock:
+        if (slot != (ss.active_slot() or ss.DEFAULT_SLOT)
+                or (ss.load(slot) or {}).get("rev") != doc.get("rev")):
+            return {"ok": False, "conflict": True, "reason": "拟办期间存档已变，请重新核对"}
+        we.stage_write(slot, arch, intent=intent, intents=[intent], queue=True,
+                       extras={"channel": "store", **({"proposal": proposal} if proposal else {})})
     card = {"action": intent["action"], "intent": intent, "slot": slot,
              "approval_id": intent["_approval_id"],
             "summary": _action_cards([intent])[0] if _action_cards([intent]) else intent["action"]}
@@ -1145,7 +1237,7 @@ def _staged_rows():
         try:
             with open(path, encoding="utf-8") as stream:
                 doc = json.load(stream)
-            if isinstance(doc, dict):
+            if isinstance(doc, dict) and not we.browser_order(doc):
                 rows.append((path, doc))
         except (OSError, ValueError):
             continue
@@ -1160,11 +1252,12 @@ def _select_staged(intents, slot):
     import save_store as ss
     rows = _staged_rows()
     if intents is None:
-        import world_edit as we
-        pending = next((d for p, d in rows if p == we.PENDING), None)
+        pending = next((d for _, d in rows if d.get("slot") == (slot or ss.active_slot() or ss.DEFAULT_SLOT)), None)
         if pending is None:
             raise ValueError("御案上无暂存")
         intents = pending.get("intents") or [pending.get("intent")]
+        if any(isinstance(it, dict) and it.get("_approval_id") for it in intents):
+            raise ValueError("请从御案选定要批阅的奏折，核对后再落笔")
         slot = slot or pending.get("slot")
     if not isinstance(intents, list) or not intents:
         raise ValueError("缺少待批奏折")
@@ -1177,10 +1270,8 @@ def _select_staged(intents, slot):
             for saved in doc.get("intents") or [doc.get("intent")]:
                 if not isinstance(saved, dict):
                     continue
-                key = requested.get("_approval_id")
-                match = (key == saved.get("_approval_id")) if key else (
-                    _intent_payload(requested) == _intent_payload(saved))
-                if match and _intent_payload(requested) == _intent_payload(saved):
+                if (requested.get("_approval_id") == saved.get("_approval_id")
+                        and _intent_payload(requested) == _intent_payload(saved)):
                     found = (path, doc, saved)
                     break
             if found:
@@ -1197,7 +1288,7 @@ def _select_staged(intents, slot):
             raise ValueError("同一份奏折只需批阅一次")
         seen.add(key)
         chosen.append(dict(saved))
-        refs.append((path, saved))
+        refs.append(((path, actual_slot, doc.get("t")), saved))
     if slot != (ss.active_slot() or ss.DEFAULT_SLOT):
         raise ValueError("已切换存档，请返回原档批阅或重新拟办")
     return slot, chosen, refs
@@ -1206,24 +1297,35 @@ def _select_staged(intents, slot):
 def _consume_staged(refs):
     import world_edit as we
     with we.pend_mutex():
-        for path, selected in refs:
-            try:
-                with open(path, encoding="utf-8") as stream:
-                    doc = json.load(stream)
-                items = doc.get("intents") or [doc.get("intent")]
-                key = selected.get("_approval_id")
-                rest = [it for it in items if not (
-                    isinstance(it, dict) and
-                    ((key and it.get("_approval_id") == key) or (not key and it == selected)))]
-                if len(rest) == len(items):
-                    continue
-                if rest:
-                    doc["intent"], doc["intents"] = rest[0], rest
-                    we._atomic_write(path, doc)
+        # 写档期间，浏览器可能已批完首件，队列中的下一件随之移到 PENDING。
+        # 持锁重读一次，只在重建版原档位下找已选编号。无编号旧折还需核对原文件和时间。
+        remaining = list(refs)
+        for path, doc in _staged_rows():
+            items = doc.get("intents") or [doc.get("intent")]
+            rest = []
+            for item in items:
+                for index, ((source, slot, stamp), selected) in enumerate(remaining):
+                    if not isinstance(item, dict) or doc.get("slot") != slot:
+                        continue
+                    key = selected.get("_approval_id")
+                    if key:
+                        if item.get("_approval_id") != key:
+                            continue
+                    elif (path not in (source, we.PENDING) or doc.get("t") != stamp or item != selected):
+                        continue
+                    remaining.pop(index)
+                    break
                 else:
-                    os.remove(path)
-            except (OSError, ValueError):
+                    rest.append(item)
+            if len(rest) == len(items):
                 continue
+            if rest:
+                doc["intent"], doc["intents"] = rest[0], rest
+                we._atomic_write(path, doc)
+            else:
+                os.remove(path)
+            if not remaining:
+                break
         if not os.path.exists(we.PENDING) and os.path.isdir(we.QUEUE):
             for name in sorted(os.listdir(we.QUEUE)):
                 if name.endswith(".json"):
@@ -1237,7 +1339,9 @@ def _consume_staged(refs):
 def _act_on_pending(approve: bool, note: str = "",
                     expect_rev: int | None = None,
                     intents: list | None = None, slot: str | None = None) -> dict:
-    with _approval_lock:
+    import save_store as ss
+    # 选折、复核活动档、落笔和移出御案之间不能切档或回退。
+    with _approval_lock, ss.write_lock:
         return _act_on_pending_locked(approve, note, expect_rev, intents, slot)
 
 
@@ -1252,7 +1356,7 @@ def _act_on_pending_locked(approve: bool, note: str = "",
     为什么不用御案文件里那份：``world_edit.stage_write(queue=True)`` 在御案已有
     待批时会把新拟办排进队列 —— 于是"玩家点了 #8 的准，系统却批了 #5"。
     老浮层是"一次批一份"故如此；新前端必须按所见批阅，否则批甲落乙。
-    未传 intents 时（兼容老 world_write 流程）才回退到御案文件。
+    未传 intents 时仅兼容旧版无编号奏折，不能按队首猜测要批的新折。
     """
     import world_edit as we
     import save_store as ss
@@ -1263,6 +1367,9 @@ def _act_on_pending_locked(approve: bool, note: str = "",
         return {"ok": False, "reason": str(e), "slot": slot}
 
     if not approve:
+        if expect_rev is not None and (ss.load(slot) or {}).get("rev") != expect_rev:
+            return {"ok": False, "conflict": True, "slot": slot,
+                    "reason": "存档进度已变，请刷新御案后再驳回"}
         _consume_staged(refs)
         try:
             we.journal({"t": time.time(), "op": "reject", "note": note,
@@ -1272,7 +1379,22 @@ def _act_on_pending_locked(approve: bool, note: str = "",
         memory = _record_court_verdict("驳", slot, intents, note)
         return {"ok": True, "op": "reject", "slot": slot, "note": note, **memory}
 
+    # 旧版无编号折只可用御案文件自己的时间复核。无法证明来自当前进度时仍允许驳回。
+    if any(not item.get("_approval_id") for item in intents):
+        reset_at = (ss.load(slot) or {}).get("approval_reset_at")
+        if reset_at is not None and any(
+            not item.get("_approval_id") and not (
+                isinstance(staged_at, (int, float)) and staged_at > reset_at)
+            for (_, _, staged_at), item in refs
+        ):
+            return {"ok": False, "conflict": True, "slot": slot,
+                    "reason": "存档已回退或重建，旧奏折已失效，请驳回后重新拟办"}
     try:
+        # 已结束的存档允许驳回旧折，不再批准新的写入。
+        from endgame import final_state
+        current, _ = ss.deep_state_from_store()
+        if current and final_state(current.get("UserInfoManager") or {}):
+            return {"ok": False, "slot": slot, "reason": "本档已终局，旧折只可驳回"}
         res = ss.apply_intents(slot, intents, expect_rev=expect_rev)
     except ss.SaveConflict as e:
         return {"ok": False, "conflict": True, "reason": str(e), "slot": slot}
@@ -1287,7 +1409,7 @@ def _act_on_pending_locked(approve: bool, note: str = "",
                 "rejected": res.get("rejected") or [], "rev": res.get("rev")}
 
     applied_keys = {it.get("_approval_id") for it in res.get("applied") or []}
-    _consume_staged([(path, it) for path, it in refs
+    _consume_staged([(ref, it) for ref, it in refs
                      if not it.get("_approval_id") or it["_approval_id"] in applied_keys])
     try:
         we.journal({"t": time.time(), "op": "approve", "note": note,
@@ -1311,7 +1433,36 @@ def _act_on_pending_locked(approve: bool, note: str = "",
 # 对话主链路（SSE 编排）
 # ------------------------------------------------------------
 
+_chat_stops: dict[str, threading.Event] = {}
+_chat_stops_lock = threading.Lock()
+
+
+def _cancel_chat(request_id) -> bool:
+    """按单轮停下生成，迟到的中止请求不能影响同一角色的新口谕。"""
+    if not isinstance(request_id, str):
+        return False
+    with _chat_stops_lock:
+        stop = _chat_stops.get(request_id)
+        if stop is None:
+            return False
+        stop.set()
+        return True
+
+
 def _chat_events(body: dict):
+    request_id = uuid.uuid4().hex
+    stop = threading.Event()
+    with _chat_stops_lock:
+        _chat_stops[request_id] = stop
+    try:
+        yield from _chat_response(body, request_id, stop)
+    finally:
+        stop.set()
+        with _chat_stops_lock:
+            _chat_stops.pop(request_id, None)
+
+
+def _chat_response(body: dict, request_id: str, stop: threading.Event):
     """生成 SSE 事件序列（generator of bytes）。
 
     真流式编排：Agent 在工作线程里跑，事件经 queue 回传，本生成器边收边发。
@@ -1321,17 +1472,48 @@ def _chat_events(body: dict):
     """
     role = body.get("role")
     text = body.get("text") or ""
+    expected_person = body.get("expected_person_id")
+    from .persona import _role_id
+    expected_person = _role_id(expected_person) if expected_person is not None else None
     session = body.get("session_id") or "default"
     scene = body.get("scene") or "court"
     if scene not in ("court", "court_overlook", "study", "study_night", "garden", "city", "ferry",
                      "countryside", "lantern", "city_gate", "summerpalace", "garden_snow", "throne_room",
                      "chuxiu", "library", "temple", "prison", "pagoda", "hunting", "drillyard",
-                     "examhall", "arena", "battlefield"):
+                     "examhall", "arena", "battlefield", "fishing"):
         scene = "study"
     venue = "study" if scene in ("study", "study_night") else None
 
     if not role:
         yield _sse({"type": "error", "error": "缺少 role 字段"})
+        return
+
+    # 客户端展示的是哪一份人物快照，必须在开流前核对。旧客户端不传时可继续使用。
+    expected_slot = body.get("save_slot") or body.get("slot") or None
+    expected_rev = _role_id(body.get("expected_rev"))
+    check_card = any(body.get(field) is not None for field in
+                     ("expected_person_id", "expected_rev", "save_slot"))
+
+    def card_changed():
+        if not check_card:
+            return False
+        if ((body.get("expected_person_id") is not None and expected_person is None)
+                or (body.get("expected_rev") is not None and expected_rev is None)
+                or (body.get("slot") and body["slot"] != expected_slot)):
+            return True
+        import save_store as ss
+        if expected_slot and expected_slot != (ss.active_slot() or ss.DEFAULT_SLOT):
+            return True
+        snapshot, source = _deep_state()
+        return bool((expected_slot and _source_slot(source) not in (None, expected_slot))
+                    or (expected_rev is not None and expected_rev != _source_revision(source))
+                    or (expected_person is not None and
+                        _role_id(_audience_identity(role, snapshot)) != expected_person))
+
+    if card_changed():
+        yield _sse({"type": "refused", "reason": "person_changed",
+                    "text": "眼前人物资料已更新，请重读后再传旨。"})
+        yield _sse({"type": "done", "meta": {"refused": True}})
         return
 
     # 角色解析（start 事件；解析失败即 refused，不调 LLM）
@@ -1359,22 +1541,38 @@ def _chat_events(body: dict):
                         if scene not in ("garden", "garden_snow", "summerpalace"):
                             scene = "summerpalace"
                         title = _weifen_name(holder.get("weifen"))
+                    elif holder.get("type") in (3, 7, 90, 150, 50, 51, 52, 53):
+                        from .person_brief import title as person_title
+                        title = person_title(holder)
+                        venue = "zongren"
+                        scene = scene if scene in ("study", "garden") else "study"
                     elif holder.get("type") == 8 and holder.get("from") == 42:
                         venue = "city"
                         scene = scene if scene in ("city", "city_gate") else "city_gate"
             except Exception:
                 pass
         else:
-            # 内置阁臣：名号即职位
+            # 职位与在任者分别显示，不能在开口后把人名换回官名。
             name = title = ag.spec.get("名号")
-    except SystemExit:
+            import agents
+            if role in agents.AGENTS and agents.office_of(role):
+                state, _ = _deep_state()
+                current = agents.holder_of(state, agents.office_of(role), agents.role_type_of(role))
+                if current:
+                    name = current.get('name') or name
+    except SystemExit as exc:
+        from .persona import AmbiguousPerson
+        if isinstance(exc, AmbiguousPerson):
+            yield _sse({"type": "refused", "reason": "ambiguous", "text": str(exc)})
+            yield _sse({"type": "done", "meta": {"ms": 0, "refused": True}})
+            return
         yield _sse({"type": "refused",
                     "reason": "unknown",
                     "text": f"「{role}」查无此人（或已亡故、或已离场），无从奏对。"})
         yield _sse({"type": "done", "meta": {"ms": 0, "refused": True}})
         return
 
-    yield _sse({"type": "start",
+    yield _sse({"type": "start", "request_id": request_id,
                 "role": str(role), "name": name, "title": title,
                 "scene": scene, "mock": MOCK_MODE,
                 "mode": _llm_mode(ag)})
@@ -1383,18 +1581,39 @@ def _chat_events(body: dict):
     # ---- 工作线程：Agent 跑 + 事件入队 ----
     q: "queue.Queue" = queue.Queue()
     gate = _StreamGate(q)
-    lock = _role_lock(_agent_key(role, session))
+    lock = _role_lock(_agent_key(getattr(ag, 'role_id', role), session))
 
     def _worker():
         with lock:                      # 同档位/会话/真人串行，名称别名共用上下文
             try:
+                if stop.is_set():
+                    return
                 import save_store as ss
                 if body.get("slot") and body["slot"] != (ss.active_slot() or ss.DEFAULT_SLOT):
-                    raise ValueError("活动存档已切换，请返回当前人物页面重新召对")
+                    q.put({"_kind": "err", "error": "活动存档已切换，请返回当前人物页面重新召对"})
+                    return
+                if card_changed():
+                    q.put({"_kind": "changed"})
+                    return
                 ag.audience_scene = venue
                 ag.approval_ui = "scene"
                 ag.scene_task = body.get("task") or None
-                resp = ag.chat(text, on_event=gate.feed)
+                ag.expected_person_id = expected_person
+                ag.expected_revision = expected_rev
+                ag.expected_slot = expected_slot if check_card else None
+                ag.person_changed = False
+
+                def cancelled():
+                    if stop.is_set():
+                        return True
+                    if card_changed():
+                        ag.person_changed = True
+                    return ag.person_changed
+
+                resp = ag.chat(text, on_event=gate.feed, cancelled=cancelled)
+                if ag.person_changed or card_changed():
+                    q.put({"_kind": "changed"})
+                    return
                 context = getattr(ag, "_turn_context", None)
                 if context and context.get("slot") != (ss.active_slot() or ss.DEFAULT_SLOT):
                     raise ValueError("本轮对话期间活动存档已切换，请重新召对")
@@ -1413,20 +1632,36 @@ def _chat_events(body: dict):
     turn_context = None
     err = None
     while True:
-        item = q.get()
+        if stop.is_set():
+            return
+        try:
+            item = q.get(timeout=1)
+        except queue.Empty:
+            # 等首字、工具或上游超时时也要发现浏览器已关页。
+            yield _sse({"type": "heartbeat"})
+            continue
         if item is None:
             break
         if isinstance(item, dict) and item.get("_kind"):
             if item["_kind"] == "resp":
                 resp = item["resp"]
                 turn_context = item.get("context")
+            elif item["_kind"] == "changed":
+                err = "person_changed"
             else:
                 err = item["error"]
             continue
         yield _sse(item)
 
     # ---- 收尾 ----
+    if stop.is_set():
+        return
     if err:
+        if err == "person_changed":
+            yield _sse({"type": "refused", "reason": "person_changed",
+                        "text": "眼前人物资料已更新，请重读后再传旨。"})
+            yield _sse({"type": "done", "meta": {"refused": True}})
+            return
         yield _sse({"type": "error", "error": err})
         yield _sse({"type": "done", "meta": {"error": True}})
         return
@@ -1442,6 +1677,11 @@ def _chat_events(body: dict):
         yield _sse({"type": "done", "meta": _pub_meta(meta)})
         return
 
+    if meta.get("person_changed"):
+        yield _sse({"type": "refused", "reason": "person_changed",
+                    "text": "眼前人物资料已更新，请重读后再传旨。"})
+        yield _sse({"type": "done", "meta": _pub_meta(meta)})
+        return
     if not resp.ok:
         yield _sse({"type": "error", "error": resp.error or "未知错误"})
         yield _sse({"type": "done", "meta": _pub_meta(meta)})
@@ -1459,6 +1699,8 @@ def _chat_events(body: dict):
         if gate.streamed:
             yield _sse({"type": "reset"})
         for chunk in _split_deltas(clean):
+            if stop.is_set():
+                return
             yield _sse({"type": "delta", "text": chunk})
             if DELTA_MS > 0:
                 time.sleep(DELTA_MS / 1000.0)
@@ -1477,14 +1719,19 @@ def _chat_events(body: dict):
                     "flags": resp.guard.get("flags", [])})
 
     # 拟动作（奏折）
+    if stop.is_set():
+        return
     if resp.staged or rejected:
         yield _sse({"type": "actions",
                     "staged": _action_cards(resp.staged),
                     "rejected": rejected})
 
     _m = _pub_meta(meta)
-    _m["mode"] = _llm_mode(ag)          # gateway / rule（降级）/ mock
+    # 此轮可能由本地核实或故障降级接手，通道当前状态不一定是回答来源。
+    _m["mode"] = meta.get("mode") or _llm_mode(ag)
     context = turn_context or {}
+    if stop.is_set():
+        return
     if (text.strip() and clean.strip() and not rewritten and context
             and isinstance(body.get("audience_id"), str)):
         from yzg2_agent import audience
@@ -1664,6 +1911,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             pass
         finally:
             self.close_connection = True
+            if hasattr(gen, "close"):
+                gen.close()
 
     def _body_json(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
@@ -1738,6 +1987,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
+        elif path == "/api/scene/encounters":
+            import plotevent as pe
+            scene = qs.get('scene', [''])[0]
+            if scene not in pe.SCENE_PALACE and scene not in pe.SCENE_ALIAS:
+                self._json({'ok': False, 'reason': '未知场景。'}, 400)
+                return
+            try:
+                deep, _ = _deep_state()
+                if not isinstance(deep.get('UserInfoManager'), dict):
+                    self._json({'ok': False, 'reason': '当前存档未载入。'}, 409)
+                    return
+                self._json({'ok': True, 'result': {'encounters': pe.scene_encounters(deep, scene)}})
+            except Exception as exc:
+                self._json({'ok': False, 'error': str(exc)}, 500)
+
         elif path == "/api/scene/cast":
             scene = qs.get("scene", [""])[0] or "court"
             try:
@@ -1784,15 +2048,23 @@ class ApiHandler(BaseHTTPRequestHandler):
             try:
                 deep, src = _deep_state()
                 view = perception.head_view(deep)
-                import timesys as _ts
+                import actions as _act
+                view["宫禁安检"] = _act.security_check_status(deep)
+                view['宫禁回报'] = deep.get('securityReport')
                 self._json({"ok": True, "source": src,
-                            "summary": view, "clock": _ts.time_state(deep)})
+                            "summary": view, "clock": {"source": src, **_act.approval_clock(deep)}})
             except Exception as e:
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
         elif path == "/api/city/economy":
             try:
                 self._json(_city_economy())
+            except Exception as e:
+                self._json({"error": f"{type(e).__name__}: {e}"}, 500)
+
+        elif path == "/api/city/market":
+            try:
+                self._json(_city_market())
             except Exception as e:
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
@@ -1810,9 +2082,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
         elif path == "/api/state/economy":
-            # 快捷操作面板（原版收支表/地图情报口径）：只做描述性聚合，不虚构收支公式数值
+            # 户部、收支表和地图情报基于同一份存档快照。
             try:
-                import json as _json
+                import actions as _actions
+                import economy as _eco
+                import monthly as _monthly
                 deep, src = _deep_state()
                 uim = deep.get("UserInfoManager") or {}
                 cities = [c for c in (deep.get("cityMap") or [])
@@ -1834,25 +2108,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                     agg["zhian_avg"] = round(sum(c.get("zhian") or 0 for c in cities) / len(cities))
                 unrest = [{"name": c.get("name"), "minxin": c.get("_minxin")}
                           for c in cities if c.get("_minxin") is not None and c["_minxin"] < 60]
-                tax = None
-                try:
-                    tiers = _json.load(open(os.path.join(_ROOT, "tables", "cd_country__shuilv.json"), encoding="utf-8"))
-                    cur = tiers.get(str(uim.get("shuilv")))
-                    if cur:
-                        tax = {"level": uim.get("shuilv"), "name": cur.get("name"), "value": cur.get("value")}
-                except Exception:
-                    pass
-                # 原版月度收支公式（SalaryManager 一整套，见 economy.py + docs/orig_deep/13）
-                node = None
-                try:
-                    import economy as _eco
-                    node = _eco.monthly_node(deep)
-                except Exception:
-                    node = None
+                level = _eco.tax_level(uim)
+                tax = {"level": level, "name": (_actions.TAX_TIERS.get(level) or {}).get("name", "旧档"),
+                       "value": _eco.tax_pct(uim)}
+                ledger = uim.get("treasuryLedger")
+                last = ledger.get("last") if isinstance(ledger, dict) else None
                 self._json({"ok": True, "source": src,
                             "money": uim.get("money"), "huangwei": uim.get("huangwei"),
                             "tax": tax, "cities": agg, "unrest": unrest,
-                            "monthly": node})
+                            "monthly": _eco.monthly_node(deep),
+                            "tax_comparison": _monthly.tax_preview(deep, _actions.TAX_TIERS) if uim else None,
+                            "treasury": _eco.treasury_statement(uim) if uim else None, "last_quarter": last})
             except Exception as e:
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
@@ -1883,11 +2149,22 @@ class ApiHandler(BaseHTTPRequestHandler):
                 dm = ((deep or {}).get("roleManagr") or {}).get("dataMap") or []
                 import agents as _ag
                 onames = _ag._office_names()
+                locks = deep.get("EventLockMap") or {}
+                graduates = locks.get("dataCfg", locks).get("graduates", [])
+                pupils = {}
+                for child in _act.zongren_children(deep):
+                    if child.get("taifuId"):
+                        pupils.setdefault(str(child["taifuId"]), []).append({
+                            "id": child.get("id"), "name": child.get("name")})
                 officials = []
                 for r in dm:
-                    if not isinstance(r, dict) or r.get("type") != 1 or not r.get("name"):
+                    if not _act.role_present(r) or r.get("type") != 1:
                         continue
                     officials.append({
+                        "graduate": r.get("id") in graduates,
+                        "pupils": pupils.get(str(r.get("id")), []),
+                        **{key: r.get(key) for key in ("wuli", "tongyu", "zhengzhi", "zhili", "daode")},
+                        "office_block": _act.office_block(deep, r),
                         "id": r.get("id"), "name": r.get("name"),
                         "guanzhi": r.get("guanzhi"),
                         "guanzhi_name": onames.get(r.get("guanzhi")) or "赋闲",
@@ -1896,13 +2173,18 @@ class ApiHandler(BaseHTTPRequestHandler):
                                         if r.get("guanzhi") else None),
                     })
                 # 空缺官职（官册内但无在职者）
-                held = {r.get("guanzhi") for r in dm
-                        if isinstance(r, dict) and r.get("type") == 1 and r.get("guanzhi")}
+                held = {r["guanzhi"] for r in officials}
                 vacant = [{"office": oid, "name": nm}
                           for oid, nm in onames.items() if oid and oid not in held]
                 salary_tiers = getattr(_act, "SALARY_TIERS", {})
+                officials.sort(key=lambda r: not r["graduate"])
                 self._json({"ok": True, "officials": officials, "vacant_offices": vacant,
-                            "salary_tiers": salary_tiers})
+                            "factions": list(_act.FACTION_NAMES), "missions": deep.get("factionMissions", []),
+                            "reports": deep.get("factionReport", []),
+                            "factionDetail": deep.get("factionDetail", []),
+                            "followers": [a for a in _act.investigators(deep) if a["job"] == "随从"],
+                            "away": _act.duty_absences(deep),
+                            "salary_tiers": salary_tiers, "salary_plans": _act.salary_options(deep)})
             except Exception as e:
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
@@ -1912,13 +2194,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                 import actions as _act
                 deep, src = _deep_state()
                 dm = ((deep or {}).get("roleManagr") or {}).get("dataMap") or []
-                by_id = {r.get("id"): r for r in dm if isinstance(r, dict)}
+                by_id = {}
+                for person in dm:
+                    if isinstance(person, dict) and type(person.get("id")) is int and person["id"] >= 0:
+                        rid = person["id"]
+                        by_id[rid] = None if rid in by_id else person
                 identities = _act._load_table("cd_positions__shenfen.json")
                 type_names = {3: "皇子", 7: "公主", 90: "养子", 150: "养女",
                               50: "皇孙", 51: "皇孙女", 52: "皇外孙", 53: "皇外孙女"}
                 out = []
                 for role in _act.zongren_children(deep):
-                    teacher = by_id.get(role.get("taifuId"))
+                    teacher_id = _act._num(role.get("taifuId"))
+                    teacher = by_id.get(teacher_id) if type(teacher_id) is int else None
+                    if _act.royal_story.teacher_issue(teacher):
+                        teacher = None
                     reason = _act.zeshi_reason(role, deep)
                     can_lichu, lichu_info = _act._validate_lichu(
                         {"target_role": role.get("id")}, deep)
@@ -1932,11 +2221,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "icon": _icon_url(role.get("icon")), "age": role.get("age"),
                         "type": role.get("type"), "shenfen": role.get("shenfen"),
                         "shenfen_name": identity.get("name") or type_names.get(role.get("type"), "宗室"),
-                        "teacher_id": role.get("taifuId"),
+                        "teacher_id": teacher_id,
                         "teacher": ({"id": teacher.get("id"), "name": teacher.get("name"),
                                      "icon": _icon_url(teacher.get("icon"))} if teacher else None),
                         "wenxue": role.get("wenxue"), "zhili": role.get("zhili"),
                         "peiyang": role.get("peiyang"),
+                        "royal": _act.royal_story.snapshot(deep, role),
                         "can_zeshi": not reason, "zeshi_reason": reason,
                         "can_lichu": can_lichu,
                         "lichu_reason": "" if can_lichu else str(lichu_info),
@@ -1988,9 +2278,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         elif path == "/api/state/time":
             # 时辰 / 体能（F 项）：时段、今日剩余步数、体力与体能换算
             try:
-                import timesys as _ts
+                import actions as _act
                 deep, src = _deep_state()
-                self._json({"ok": True, "source": src, **(_ts.time_state(deep))})
+                self._json({"ok": True, "source": src, **_act.approval_clock(deep)})
             except Exception as e:
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
@@ -2029,31 +2319,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
         elif path == "/api/state/ill":
-            # 太医院点选用：病人（`shengbing` > 0）+ 御医（**type=5 TAI_YI**）。
-            # ⚠ 两处曾错：① `shengbing` 是 **int**（原版 getValue(126)||0）不是 list；
-            #   ② 御医是 ROLE_TYPE.TAI_YI=**5**，不是 9（9 是内廷）。
-            #   病级必须经 `disease[id].lv` 换算，等级由 `exp` 反查 level 表。
             try:
                 import actions as _act
+                import medical
                 deep, src = _deep_state()
-                dm = ((deep or {}).get("roleManagr") or {}).get("dataMap") or []
-                out = []
-                for r in dm:
-                    if not isinstance(r, dict) or not r.get("name"):
-                        continue
-                    ill = isinstance(r.get("shengbing"), (int, float)) and r["shengbing"] > 0
-                    if r.get("type") == 5 or ill:
-                        out.append({
-                            "id": r.get("id"), "name": r.get("name"),
-                            "type": r.get("type"),
-                            "shengbing": r.get("shengbing") or 0,
-                            "bingLv": _act._bing_lv(r),
-                            "yishu": r.get("yishu"),
-                            "exp": r.get("exp"),
-                            "yishuLv": _act._yishu_lv(r),
-                            "shouming": r.get("shouming"),
-                        })
-                self._json({"ok": True, "roles": out})
+                self._json({"ok": True, "source": src, **medical.clinic(deep),
+                            "alchemy": _act.alchemy_options(deep)})
             except Exception as e:
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
@@ -2098,13 +2369,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                 import wulin as _wl
                 deep, src = _deep_state()
                 dm = ((deep or {}).get("roleManagr") or {}).get("dataMap") or []
-                wl = [r for r in dm if isinstance(r, dict) and _wl.is_wulin(r)]
+                from core.role_state import is_present
+                wl = [r for r in dm if _wl.is_wulin(r) and is_present(r)]
                 sample = ""
                 if wl:
-                    g = _rnd.Random(0)
+                    g = _rnd.Random()
                     sample = _rm.rumor_for_role(g.choice(wl), wl, g)
                 self._json({"ok": True, "src": src,
                             "rumors": _rm.current_rumors(deep),
+                            "entries": _rm.rumor_entries(deep),
                             "sample": sample})
             except Exception as e:
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
@@ -2240,6 +2513,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             body = self._body_json()
             self._sse_stream(_chat_events(body))
 
+        elif path == "/api/chat/cancel":
+            body = self._body_json()
+            request_id = body.get("request_id") if isinstance(body, dict) else None
+            self._json({"ok": True, "cancelled": _cancel_chat(request_id)})
+
         elif path == "/api/settings/models":
             try:
                 self._json(llm_config.fetch_models(self._body_json()))
@@ -2276,7 +2554,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if (body.get("expect_rev") is not None
                             and body["expect_rev"] != doc["rev"]):
                         raise ss.SaveConflict("王朝进度已更新，请重新读取结算预览")
-                    if _staged_rows():
+                    if any(d.get("slot", slot) == slot for _, d in _staged_rows()):
                         self._json({"ok": False, "reason": "御案尚有拟办，请先批阅再推进"}, 409)
                         return
                     arch = dict(doc["arch"])
@@ -2338,6 +2616,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         elif path == "/api/actions/reject":
             body = self._body_json()
             self._json(_act_on_pending(False, body.get("note", ""),
+                                       expect_rev=body.get("expect_rev"),
                                        intents=body.get("intents"), slot=body.get("slot")))
 
         elif path == "/api/scene/enter":
@@ -2395,32 +2674,30 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "reason": "缺少 luren_id"}, 400); return
 
             def _go(deep):
-                enc = {"luren_id": lid}
-                touch = _pe.luren_touch(deep, lid) or {}
-                # 重新生成该个体的完整信息（含真人姓名/旁白）
-                # luren.palace 存的是 luren_palace 行 id → 先映射回场景 palace id
-                lr = _pe._table("cd_luRen__luren").get(int(lid)) or {}
-                lp = (lr.get("palace") or [])
-                lprow = _pe._table("cd_luRen__luren_palace").get(int(lp[0])) if lp else None
-                pid = (lprow or {}).get("palace")
-                encs = (_pe.luren_for_palace(deep, pid, include_ids=[lid])
-                        if pid is not None else [])
-                hit = next((e for e in encs if e.get("luren_id") == int(lid)), None)
-                if hit:
-                    enc = hit
-                enc["task"] = _pe.task_of(deep, enc)
-                role = _pe._find_role(deep, enc.get("role_id")) if enc.get("role_id") is not None else None
-                if role:
-                    enc["narration"] = _pe.role_bio(role)
-                    enc["role_ref"] = f"role:{role.get('id')}"
+                if body.get('story') is True:
+                    return _pe.walk_node(deep, lid, role_id=body.get('role_id'))
+                lr = _pe._load('cd_luRen__luren').get(str(lid)) or {}
+                palace = (lr.get('palace') or [None])[0]
+                pid = (_pe._load('cd_luRen__luren_palace').get(str(palace)) or {}).get('palace')
+                if pid is None:
+                    return {'ok':False, 'reason':'未找到此见闻。'}
+                enc = next((e for e in _pe.luren_for_palace(deep, pid, include_ids=[lid])
+                            if e['luren_id'] == lid), None)
+                if not enc or body.get('role_id', enc.get('role_id')) != enc.get('role_id'):
+                    return {'ok':False, 'reason':'人物身份已变，请重新入场。'}
+                enc['task'] = _pe.task_of(deep, enc)
+                if enc.get('role_id') is not None:
+                    role = _pe._find_role(deep, enc['role_id'])
+                    enc['role_ref'] = 'role:' + str(role['id'])
+                    enc['narration'] = _pe.role_bio(role)
+                    enc['touched'] = _pe.luren_touch(deep, lid)
                 else:
-                    enc["narration"] = _pe.narrate(deep, int(lid)).get("text") or ""
-                enc["touched"] = touch
+                    enc['narration'] = _pe.narrate(deep, lid).get('text', '')
                 return enc
 
             try:
                 res = _pe.commit(_go, op="luren_touch",
-                                 note=f"点击路人 #{lid}")
+                                 note=f"点击路人 #{lid}", skip_unchanged=True)
                 if not res.get("ok"):
                     self._json(res, 400); return
                 self._json(res)
@@ -2437,11 +2714,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "reason": "缺少 luren_id"}, 400); return
 
             def _go(deep):
-                return _pe.walk_node(deep, int(lid), body.get("node_id"))
+                return _pe.walk_node(deep, int(lid), body.get("node_id"), body.get("role_id"))
 
             try:
                 res = _pe.commit(_go, op="luren_narrate",
-                                 note=f"路人 #{lid} 对白展开")
+                                 note=f"路人 #{lid} 对白展开", skip_unchanged=True)
                 if not res.get("ok"):
                     self._json(res, 400); return
                 self._json(res)
@@ -2460,7 +2737,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
             def _go(deep):
                 return _pe.walk_choose(deep, int(lid), int(nid),
-                                       int(body.get("btn_index", -1)))
+                                       body.get("btn_index", -1), body.get("selection"))
 
             try:
                 res = _pe.commit(_go, op="luren_choose",
@@ -2475,23 +2752,53 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
 
         elif path == "/api/scene/press":
-            # node77 按钮钩子（原版点击功能按钮触发卡组）：body {scene, btn_id}。
+            # 按钮先经原版 node77 卡组，再按 button.event 执行对应的场合入口。
             import plotevent as _pe
+            from core.rules import scene as _scene_rules
             body = self._body_json()
             scene, btn = body.get("scene"), body.get("btn_id")
             if scene is None or btn is None:
                 self._json({"ok": False,
                             "reason": "缺少 scene / btn_id"}, 400); return
+            try:
+                bid = int(btn)
+            except (TypeError, ValueError):
+                self._json({"ok": False, "reason": "按钮编号无效"}, 400); return
+            route = _scene_rules.resolve_button(bid)
+            expected = {71: ('suburb', 'weiLieChang'), 61: ('suburb', 'diaoYu'),
+                        617: ('honglu', 'HongLuSiJiShiEnter'), 920: ('yiguan', 'shichenEnter')}
+            if expected.get(bid) != (scene, route.get('target')):
+                self._json({"ok": False, "reason": "按钮不属于当前场景"}, 400); return
+            if route.get("kind") != "event":
+                self._json({"ok": False, "reason": "当前按钮没有可执行的场合事件"}, 400); return
 
             def _go(deep):
-                return _pe.trigger_card_group(deep, 77,
-                                              ctx={"args": body.get("btn_id")})
+                rep = _pe.trigger_card_group(deep, 77, ctx={"args": bid})
+                result = {"fired": rep.get("fired") or [], "pool": rep.get("pool"),
+                          "unknown_ops": rep.get("unknown_ops") or []}
+                if bid == 71:
+                    activity = _pe.settle_suburb_activity(deep, "hunting")
+                    if activity.get("ok") is False: return activity
+                    result.update(navigate="/hunting", activity=activity, message=activity["message"])
+                elif bid == 61:
+                    activity = _pe.settle_suburb_activity(deep, "fishing")
+                    if activity.get("ok") is False: return activity
+                    result.update(navigate="/fishing", activity=activity, message=activity["message"])
+                elif bid == 617:
+                    result['message'] = _envoy_ledger(deep)
+                elif bid == 920:
+                    # 接见只在鸿胪寺入口抽取，沿用存档中的未完对白和冷却。
+                    result['navigate'] = '/honglu'
+                return result
 
             try:
-                res = _pe.commit(_go, op="scene_press",
+                res = _pe.commit(_go, op="scene_press", skip_unchanged=True,
                                  note=f"{scene} 按钮 {btn}（node77）")
                 if not res.get("ok"):
-                    self._json(res, 400); return
+                    detail = res.get('result') or {}
+                    reason = res.get('reason') or detail.get('reason') or detail.get('message') or '场合事务未成'
+                    self._json({**res, 'reason': reason}, 400)
+                    return
                 rep = res.get("result") or {}
                 out = {"fired": [{"id": c.get("id"), "name": c.get("name"),
                                   "comment": c.get("comment"),
@@ -2499,7 +2806,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                                   "deltas": c.get("deltas")}
                                  for c in rep.get("fired") or []],
                        "pool": rep.get("pool"),
-                       "unknown_ops": sorted({u.get("op") for u in (rep.get("unknown_ops") or [])})}
+                       "unknown_ops": sorted({u.get("op") for u in (rep.get("unknown_ops") or [])}),
+                       "activity": rep.get("activity"),
+                       "navigate": rep.get("navigate"),
+                       "message": rep.get("message")}
                 self._json({**res, "result": out})
             except Exception as e:
                 self._json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
@@ -2597,14 +2907,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             import world_edit as we
             cleared = {"pending": False, "queue": 0}
             try:
-                if os.path.exists(we.PENDING):
-                    os.remove(we.PENDING)
-                    cleared["pending"] = True
-                qdir = we.QUEUE
-                if os.path.isdir(qdir):
-                    for f in os.listdir(qdir):
-                        if f.endswith(".json"):
-                            os.remove(os.path.join(qdir, f))
+                with we.pend_mutex():
+                    for path_to_clear, _ in _staged_rows():
+                        os.remove(path_to_clear)
+                        if path_to_clear == we.PENDING:
+                            cleared["pending"] = True
+                        else:
                             cleared["queue"] += 1
                 self._json({"ok": True, **cleared})
             except Exception as e:
@@ -2647,9 +2955,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                 path[len("/api/save/"):-len("/rollback")]).rstrip("/")
             body = self._body_json()
             try:
-                doc = ss.rollback(slot or ss.DEFAULT_SLOT, body.get("name"))
+                with ss.write_lock:
+                    if slot != ss.active_slot():
+                        raise ss.SaveConflict("已切换存档，请重新读取当前档的快照")
+                    doc = ss.rollback(slot, body.get("name"), expect_rev=body.get("expect_rev"))
                 self._json({"ok": True, "slot": doc.get("slot"),
                             "rev": doc.get("rev")})
+            except ss.SaveConflict as e:
+                self._json({"ok": False, "conflict": True, "slot": slot, "reason": str(e)})
             except Exception as e:
                 self._json({"ok": False, "error": f"{type(e).__name__}: {e}"})
 
@@ -2675,7 +2988,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
         elif path == "/api/agents/reset":
             body = self._body_json()
-            _drop_agent(body.get("role"), body.get("session_id") or "default")
+            try:
+                _drop_agent(body.get("role"), body.get("session_id") or "default")
+            except SystemExit:
+                self._json({"ok": False, "reason": "请从当前名册选定一人。"}, 400)
+                return
             self._json({"ok": True})
 
         else:

@@ -17,9 +17,11 @@
         <div v-if="loading" class="qbody">载入中…</div>
         <div v-else-if="err" class="qbody err">{{ err }}</div>
 
-        <!-- 收支表：描述性聚合（国库 / 税率档 / 经济底盘），月度收支结算走游戏内原版流程 -->
+        <!-- 季结时保留上期账单，核对前后两期的现银。 -->
         <div v-else-if="mode === 'balance' && eco" class="qbody">
           <div class="qrow"><span>国库余额</span><b>{{ fmtMoney(eco.money) }}</b></div>
+          <TreasuryStatement :statement="eco.treasury" />
+          <TreasuryStatement :statement="eco.last_quarter" />
           <div class="qrow" v-if="eco.tax">
             <span>当前税率</span><b>{{ eco.tax.name }} · {{ eco.tax.value }}%</b>
           </div>
@@ -29,7 +31,7 @@
           <div class="qrow"><span>农业 / 商业 / 矿业等级</span>
             <b>{{ agg.nongye }} / {{ agg.shangye }} / {{ agg.kuangye }}</b>
           </div>
-          <p class="qnote">收支月度结算以游戏内原版流程为准；此处为存档读数概览。</p>
+          <p class="qnote">旧档从首次记账时的现银起算。往月收支照旧用于季结。</p>
         </div>
 
         <!-- 地图情报：我方城池聚合 + 民心告警 -->
@@ -69,17 +71,9 @@
 
         <!-- 税率调整：五档，直达丞相拟办（adjust_tax，level 0-4） -->
         <div v-else-if="mode === 'tax'" class="qbody">
-          <div class="qrow" v-if="eco && eco.tax">
-            <span>当前税率</span><b>{{ eco.tax.name }} · {{ eco.tax.value }}%</b>
-          </div>
-          <p class="qnote">点选税档 → 预填口谕至丞相，走拟办→朱批闭环，一月一调。</p>
-          <div class="tax-tiers">
-            <button v-for="t in TAX_TIERS" :key="t.level" class="tier"
-                    :class="{ cur: eco && eco.tax && eco.tax.level === t.level }"
-                    @click="pickTax(t)">
-              {{ t.name }} {{ t.value }}%
-            </button>
-          </div>
+          <TaxComparison v-model="picked" :snapshot="eco" />
+          <p class="qnote">一月一调。预填后还须传旨、拟办和朱批。</p>
+          <button class="ui-btn" :disabled="!picked" @click="pickTax(picked)">预填调税口谕</button>
         </div>
       </div>
     </div>
@@ -87,25 +81,24 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { getJSON } from '../api'
+import { useGameSession } from '../game-session.js'
+import TaxComparison from './TaxComparison.vue'
+import TreasuryStatement from './TreasuryStatement.vue'
 
 const emit = defineEmits(['prefill', 'open-turn'])
 
-// 原版 cd_country__shuilv 五档（免税5/减征10/普通15/多征20/强征25）
-const TAX_TIERS = [
-  { level: 0, name: '免税', value: 5 },
-  { level: 1, name: '减征', value: 10 },
-  { level: 2, name: '普通', value: 15 },
-  { level: 3, name: '多征', value: 20 },
-  { level: 4, name: '强征', value: 25 },
-]
+const picked = ref(null), game = useGameSession()
 
 const mode = ref(null)   // null | 'balance' | 'map' | 'tax' | 'mem'
 const eco = ref(null)
 const loading = ref(false)
 const err = ref('')
 let requestVersion = 0
+watch([() => game.active, () => game.activeSave?.rev], () => {
+  if (mode.value === 'tax' || mode.value === 'balance') open(mode.value)
+})
 
 // ── 奏折库（原版 ZOU_ZHE=44）──
 const mems = ref([])
@@ -128,7 +121,7 @@ const title = computed(() =>
 
 function fmtMoney(m) {
   if (m == null) return '—'
-  return m >= 10000 ? Math.round(m / 10000) + ' 万两' : m + ' 两'
+  return m.toLocaleString('zh-CN') + ' 两'
 }
 function fmtWan(v) {
   if (v == null) return '—'
@@ -137,6 +130,7 @@ function fmtWan(v) {
 
 async function open(m) {
   const current = ++requestVersion
+  picked.value = null
   mode.value = m
   loading.value = true
   err.value = ''
@@ -186,7 +180,7 @@ function pickTax(t) {
 }
 .qmodal { position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,.55);
   display: flex; align-items: center; justify-content: center; }
-.qcard { width: 24rem; max-width: 90vw; max-height: 80vh; overflow-y: auto;
+.qcard { width: 32rem; max-width: 90vw; max-height: 80vh; overflow-y: auto;
   background: rgba(26,20,14,.97); border: 1px solid rgba(201,164,92,.5);
   border-radius: 4px; box-shadow: 0 8px 32px rgba(0,0,0,.6); }
 .qhead { display: flex; justify-content: space-between; align-items: center;
@@ -203,12 +197,6 @@ function pickTax(t) {
 .qnote { color: var(--ink-dim); font-size: .75rem; margin-top: .7rem; }
 .unrest { margin-top: .5rem; }
 .unrest-head { color: #e8735c; font-size: .8rem; letter-spacing: .1em; }
-.tax-tiers { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .6rem; }
-.tier { padding: .35rem .8rem; font-family: inherit; font-size: .85rem; cursor: pointer;
-  color: var(--jin-dim); background: transparent;
-  border: 1px solid rgba(201,164,92,.35); border-radius: 10px; }
-.tier:hover { color: var(--jin); border-color: var(--jin); }
-.tier.cur { color: var(--jin); border-color: var(--jin); background: rgba(201,164,92,.12); cursor: default; }
 /* 推进一月 */
 .qbtn.turn { border-color: rgba(139,37,26,.55); color: #d98b7e; }
 .qbtn.turn:hover { color: var(--jin); }

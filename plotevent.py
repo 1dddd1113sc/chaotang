@@ -874,16 +874,8 @@ def _role_count(deep, conds):
 
 def _zhenbao_num(deep, zb_id):
     """ZhenBaoManager.findZhenBaoNum(id)：珍宝库含该 id 的数量。"""
-    zb = deep.get("ZhenBaoManager") or {}
-    for key in ("dataMap", "list", "zhenbaos"):
-        rows = zb.get(key)
-        if isinstance(rows, list):
-            return sum(1 for x in rows if isinstance(x, dict)
-                       and _num(x.get("id"), x.get("zhenbaoId", -1)) == _num(zb_id, -2))
-        if isinstance(rows, dict):
-            return sum(1 for x in rows.values() if isinstance(x, dict)
-                       and _num(x.get("id"), x.get("zhenbaoId", -1)) == _num(zb_id, -2))
-    return 0
+    import story_inventory
+    return sum(n for tid, _, _, n in story_inventory.stock(deep) if tid == zb_id)
 
 
 def _is_use_card(deep, card_id, times):
@@ -1912,9 +1904,8 @@ def _deal_reward_impl(deep, reward, ctx_role=None, ctx=None):
         elif op == 88 and len(row) >= 3:
             # 字符串参数链：[88, "条件#链", "属性#链", …]
             for i in range(1, len(row) - 1, 2):
-                cond = [x for x in str(row[i]).split("#") if x != ""]
-                adds = [x for x in str(row[i + 1]).split("#") if x != ""]
-                cond = [_num(x, x) for x in cond]
+                cond = _split_params(row[i])
+                adds = _split_params(row[i + 1])
                 for r in dm:
                     if isinstance(r, dict) and _attr_cmp_chain(r, cond):
                         for j in range(0, len(adds) - 1, 2):
@@ -2033,15 +2024,11 @@ def _deal_reward_impl(deep, reward, ctx_role=None, ctx=None):
             deltas.append({"who": role.get("name"), "attr": "养子/养女",
                            "to": role.get("id"), "note": f"born {born_age}→adopt {role['age']}"})
         elif op == 116 and len(row) >= 2:
-            # 材料入库：materialBag[id]+=1
-            mb = deep.setdefault("materialBag", [])
+            import street_story
             mid = _num(row[1], -1)
-            if isinstance(mb, list) and 0 <= mid < 512:
-                while len(mb) <= mid:
-                    mb.append(0)
-                mb[mid] = _num(mb[mid]) + 1
+            if street_story.adjust(deep, {mid: 1}):
                 deltas.append({"who": "materialBag", "attr": str(mid),
-                               "to": mb[mid]})
+                               "to": street_story.balance(deep, mid)})
         elif op in (102, 113) and len(row) >= 2:
             # 按参数随机珍宝入库：cd_zhenbao 过滤后随机
             zb_rows = _table("cd_zhenbao__zhenbao")
@@ -2587,7 +2574,7 @@ def _deal_reward_impl(deep, reward, ctx_role=None, ctx=None):
         elif op == 234 and len(row) >= 3:
             # [234, 条件#, 属性#]：国家筛选后批量加
             cond = _split_params(row[1])
-            adds = _split_params(row[2])
+            adds = _split_params(str(row[2]).replace('$', '#')) if isinstance(row[2], str) else _split_params(row[2])
             n = 0
             for c in (deep.get("shiLiMap") or []):
                 if isinstance(c, dict) and _attr_cmp_chain(c, cond):
@@ -2913,9 +2900,11 @@ SCENE_PALACE = {
     "yangxin": 1,     # 养心殿（同义 key：study）
     "harem": 5,       # 后宫
     "chuxiu": 13,     # 储秀宫，cd_palaceTable__palaces #13
+    "baique": 259, "heique": 260,
     "city": 24,       # 京城
     "garden": 61,     # 御花园
     "suburb": 17,     # 郊外
+    "hunting": 52,    # 狩猎场（郊外按钮 palaceId=52）
     "dongshi": 204,   # 东市
     "xishi": 63,      # 西市
     "yipinlou": 32,   # 一品楼
@@ -2988,7 +2977,36 @@ def _derive_role_field(field, role, deep=None, month=None):
             m = _num(((deep or {}).get("UserInfoManager") or {}).get("month"))
         bm = role.get("birthMonth")
         return 1 if isinstance(bm, (int, float)) and int(bm) == int(m) else 0
+    if not deep:
+        return role.get(field)
+    if field == 'isMyCountry':
+        return int(role.get('guishu') == 1) if 'guishu' in role else role.get(field)
+    if field == 'belongEnmity':
+        country = _country_row(deep, role.get('guishu')) or {}
+        return country.get('_diyi', role.get(field, 0))
+    if field == 'jianbao_evt' and isinstance(role.get('jianbao'), dict):
+        return int(_num(role['jianbao'].get('huihe')) > _num(deep['UserInfoManager'].get('huihe')))
+    if field == 'zhuzi_type' or field.startswith('zhuzi#'):
+        master = _find_role(deep, role.get('zhuziId', role.get('zhuzi_id', -1))) or {}
+        return master.get(field[6:], role.get(field))
+    if field == 'luren_shicong_num':
+        return len(story_attendants(deep, role))
+    if field == 'zinv#length':
+        return len(role.get('zinv') or [r for r in _roles(deep) if r.get('shengmu_id', -1) == role.get('id')])
+    if field == 'isSMJiRi':
+        mother = _find_role(deep, role.get('shengmu_id', -1))
+        if mother and 'jiri' in mother:
+            from core.role_state import is_present
+            return int(not is_present(mother) and mother['jiri'] == deep['UserInfoManager'].get('month'))
+    if field == 'isHuiZeng' and 'huizeng' in role:
+        return int(_num(role.get('huizeng')) > _num(deep['UserInfoManager'].get('huihe')))
     return role.get(field)
+
+
+def story_attendants(deep, master):
+    from core.role_state import is_present
+    return [r for r in _roles(deep) if r.get('type') == 8 and r.get('state', 0) in (0, 140)
+            and r.get('zhuziId', r.get('zhuzi_id', -1)) == master.get('id') and is_present(r)]
 
 
 def luren_rows_for_palace(palace_id):
@@ -3009,7 +3027,7 @@ def luren_for_palace(deep, palace_id, rng=None, strict=True, include_ids=None):
 
     原版口径：rate（indexRandom(100)<rate；rate>100 视为必过）、
     role_limit 筛存档真人（命中则把 role 绑上）、cool 冷却（首触 cool=回合+表cool）、
-    touch 语义未全考证 → 全部按可出场处理，冷却账记在 UserInfoManager._lurenTouch。
+    入场按出现场合和人物条件筛选。续读优先，使用原先的角色和段落。
     include_ids：强制包含的 luren（如刚点开的个体——touch 后 cool 生效，正常会筛掉）。
     """
     now = _num((deep.get("UserInfoManager") or {}).get("huihe"))
@@ -3020,12 +3038,17 @@ def luren_for_palace(deep, palace_id, rng=None, strict=True, include_ids=None):
     touch_map = touch_map if isinstance(touch_map, dict) else {}
     dm = ((deep.get("roleManagr") or {}).get("dataMap")) or []
     include_ids = {int(x) for x in (include_ids or [])}
+    import encounter_story as stories
     out = []
     for lid, lr in luren_rows_for_palace(palace_id):
         if lr.get("off"):
             continue
         rec = touch_map.get(str(lid)) or {}
-        if lid not in include_ids:
+        progress = stories.cursor(deep, lid)
+        resume = bool(progress.get('active'))
+        if not resume and lid not in include_ids:
+            if progress.get('done') is not None and (stories.route(lid)['type'] == 1 or progress['done'] == now):
+                continue
             rate = lr.get("rate") or 0
             if rate and rate <= 100:
                 r = (rng.random() if rng else random.random())
@@ -3034,24 +3057,37 @@ def luren_for_palace(deep, palace_id, rng=None, strict=True, include_ids=None):
             if _num(rec.get("cool_until")) > now:
                 continue
         role = None
-        if lr.get("role_limit"):
+        if resume:
+            role = stories.bound(deep, progress) if 'rid' in progress else None
+            if 'rid' in progress and not role:
+                continue
+        elif lid in (6, 7):
+            role = stories.guard(deep, lid)
+            if not role or not stories.allowed(deep, lr, role):
+                continue
+        elif lr.get("role_limit"):
             cands = []
             for r0 in dm:
                 if not isinstance(r0, dict) or not r0.get("name"):
                     continue
                 if _num(r0.get("shouming"), 1) <= 0:
                     continue
-                if _role_limit_ok(lr["role_limit"], r0, month=month, deep=deep):
+                if (_role_limit_ok(lr["role_limit"], r0, month=month, deep=deep)
+                        and stories.allowed(deep, lr, r0)):
+
                     cands.append(r0)
             cands.sort(key=lambda r0: -_num(r0.get("chongai")))
             if not cands:
                 continue
             role = cands[0]
+        if not resume and not role and not stories.allowed(deep, lr, role):
+            continue
         nm = lr.get("name") or ""
         if "{$v:" in nm:
-            nm = (role or {}).get("name") or "宫人"
+            nm = (role or progress.get('guest') or {}).get("name") or (
+                '外邦贤才' if lid == 5 else '朝贺使臣' if 1 <= lid <= 4 else '宫人')
         out.append({
-            "luren_id": lid,
+            "luren_id": lid, "resume": resume,
             "name": nm,
             "kind": "role" if role else "event",
             "role_id": (role or {}).get("id"),
@@ -3063,17 +3099,8 @@ def luren_for_palace(deep, palace_id, rng=None, strict=True, include_ids=None):
             "role_limit": lr.get("role_limit") or [],
             "count": _num(rec.get("count")),
         })
-    # 同一真人可能被多条 luren 行命中（后宫实测潘君兰 ×3）：按 role_id 去重，
-    # 保留表序首个（role_limit 更具体的行通常在前）。
-    dedup, seen = [], set()
-    for e in out:
-        rid = e.get("role_id")
-        if rid is not None:
-            if rid in seen:
-                continue
-            seen.add(rid)
-        dedup.append(e)
-    return dedup
+    # 同一人物的不同见闻各自保留，由界面对召对按钮去重。
+    return sorted(out, key=lambda e: not e['resume'])
 
 
 def luren_touch(deep, luren_id):
@@ -3086,7 +3113,7 @@ def luren_touch(deep, luren_id):
                                {"count": 0, "touch_num": 0, "cool_until": 0})
     rec["count"] = _num(rec.get("count")) + 1
     rec["touch_num"] = _num(rec.get("touch_num")) + 1
-    if not _num(rec.get("cool_until")):
+    if _num(rec.get("cool_until")) <= now:
         rec["cool_until"] = now + _num(lr.get("cool"))
     return dict(rec)
 
@@ -3115,17 +3142,22 @@ def _role_var(role, key, deep, which="role"):
         return str(role.get("name") or "")
     if key == "chenghu":
         t = role.get("type")
+        if t in (3, 7):
+            return '母皇' if (deep or {}).get('UserInfoManager', {}).get('sex') == 1 else '父皇'
         return {2: "娘娘", 4: "娘娘", 10: "美人", 7: "公主", 5: "太医",
                 6: "公公", 1: "大人", 3: "殿下"}.get(t, "足下")
     if key == "weifenName":
         return str(role.get("weifen_name") or role.get("weifenName") or "")
     if key == "guishu_name":
-        return str(role.get("guishu_name") or "")
+        country = _country_row(deep or {}, role.get('guishu')) or {}
+        return str(role.get("guishu_name") or country.get('name') or '')
     if key == "jianbaoName":
-        return str(role.get("jianbao_name") or role.get("jianbaoName") or "")
+        import story_inventory
+        item = _load('cd_zhenbao__zhenbao').get(str(story_inventory.requested_id(role))) or {}
+        return str(role.get("jianbao_name") or role.get("jianbaoName") or item.get('name') or '')
     if key == "lv":
-        return str(_num(role.get("lv")))
-    return str(role.get(key) or "")
+        return str(role.get('lv') or role.get('shenfen_name') or {3:'皇子', 7:'公主', 8:'侍从'}.get(role.get('type'), ''))
+    return str(role.get(key) if role.get(key) is not None else '')
 
 
 def subst_vars(text, role=None, deep=None):
@@ -3133,7 +3165,7 @@ def subst_vars(text, role=None, deep=None):
     def _rep(m):
         spec = m.group(1)
         which, _, key = spec.partition(":")
-        if which == "role":
+        if which in ("role", "role1"):
             return _role_var(role, key, deep)
         if which == "userInfo":
             uim = ((deep or {}).get("UserInfoManager") or {})
@@ -3147,113 +3179,20 @@ def juqing_node(node_id):
 
 
 def narrate(deep, luren_id, role=None, node_id=None):
-    """取一条剧情节点的旁白 + 选项（原版 DialogueScene 的最外层）。
-
-    node_id 为空时取 luren.juqing[0]。返回 {id, text, btns, reward, contentReward}。
-    """
-    lr = _table("cd_luRen__luren").get(int(luren_id)) or {}
-    jq = lr.get("juqing") or []
-    nid = node_id if node_id is not None else (jq[0] if jq else None)
-    if nid is None:
-        return {"id": None, "text": "", "btns": [], "reward": [],
-                "contentReward": []}
-    row = juqing_node(nid)
-    return {
-        "id": nid,
-        "text": subst_vars(row.get("content"), role, deep),
-        "btns": row.get("btns") or [],
-        "reward": row.get("reward") or [],
-        "contentReward": row.get("contentReward") or [],
-        "black": row.get("black") or 0,
-    }
+    import encounter_story
+    return encounter_story.preview(deep, luren_id, role, node_id)
 
 
-# ── 对白树多轮走查（原版 DialogueScene 的分支交互）──────────────────────────
-
-def _luren_bound_role(deep, luren_id):
-    """按 luren_for_palace 同一路径重推该 luren 绑定的真人（role_limit 口径）。"""
-    lr = _table("cd_luRen__luren").get(int(luren_id)) or {}
-    rls = lr.get("role_limit") or []
-    if not rls:
-        return None
-    uim = deep.get("UserInfoManager") or {}
-    month = _num(uim.get("month"))
-    dm = ((deep.get("roleManagr") or {}).get("dataMap")) or []
-    cand = [r for r in dm if isinstance(r, dict)
-            and _role_limit_ok(rls, r, month=month, deep=deep)]
-    if not cand:
-        return None
-    cand.sort(key=lambda r: _num(r.get("chongai")), reverse=True)
-    return cand[0]
+def walk_node(deep, luren_id, node_id=None, role_id=None):
+    import encounter_story
+    if node_id is not None:
+        return encounter_story.resume(deep, luren_id, node_id)
+    return encounter_story.open_story(deep, luren_id, role_id)
 
 
-def _walk_enter(deep, luren_id, role, nid):
-    """进入一个节点：落 preReward + contentReward，返回展示 dict。"""
-    row = juqing_node(nid)
-    if not row:
-        return {"id": nid, "text": "", "btns": [], "ended": True}
-    deltas = []
-    for grp in ("preReward", "contentReward"):
-        d, uns, _ = deal_reward(deep, row.get(grp) or [], ctx_role=role)
-        deltas += d
-        if uns:
-            deltas.append({"who": "walk", "attr": "unsupported",
-                           "note": json.dumps(uns, ensure_ascii=False)[:120]})
-    return {
-        "id": nid,
-        "text": subst_vars(row.get("content"), role, deep),
-        "btns": [[str(b[0]), b[1] if len(b) > 1 else None]
-                 for b in (row.get("btns") or []) if isinstance(b, list) and b],
-        "nextId": row.get("nextId"),
-        "black": row.get("black") or 0,
-        "ended": False,
-        "deltas": deltas,
-    }
-
-
-def walk_node(deep, luren_id, node_id=None):
-    """展示对白节点（首轮 node_id=None 取 luren.juqing[0]）。落 pre/contentReward。"""
-    lr = _table("cd_luRen__luren").get(int(luren_id)) or {}
-    role = _luren_bound_role(deep, luren_id)
-    jq = lr.get("juqing") or []
-    nid = node_id if node_id is not None else (jq[0] if jq else None)
-    if nid is None:
-        return {"id": None, "text": "", "btns": [], "ended": True,
-                "role": None}
-    out = _walk_enter(deep, luren_id, role, nid)
-    out["role"] = {"id": role.get("id"), "name": role.get("name"), "icon": role.get("icon")} \
-        if isinstance(role, dict) else None
-    return out
-
-
-def walk_choose(deep, luren_id, node_id, btn_index=-1):
-    """在 node_id 节点选择：btn_index>=0 取 btns[i][1]；=-1 跟 nextId。
-
-    先落当前节点 reward，再进下一节点（pre/contentReward）。无下一节点 → ended。
-    """
-    role = _luren_bound_role(deep, luren_id)
-    row = juqing_node(node_id)
-    deltas = []
-    d, uns, _ = deal_reward(deep, row.get("reward") or [], ctx_role=role)
-    deltas += d
-    if uns:
-        deltas.append({"who": "walk", "attr": "unsupported",
-                       "note": json.dumps(uns, ensure_ascii=False)[:120]})
-    btns = row.get("btns") or []
-    if btn_index is not None and btn_index >= 0:
-        if btn_index >= len(btns) or not isinstance(btns[btn_index], list):
-            return {"ended": True, "error": f"选项越界：{btn_index}",
-                    "deltas": deltas}
-        nxt = btns[btn_index][1] if len(btns[btn_index]) > 1 else None
-    else:
-        nxt = row.get("nextId")
-    if not nxt or nxt == -1 or isinstance(nxt, (list, dict)):
-        return {"ended": True, "deltas": deltas}
-    out = _walk_enter(deep, luren_id, role, nxt)
-    out["deltas"] = deltas + out.get("deltas", [])
-    out["role"] = {"id": role.get("id"), "name": role.get("name"), "icon": role.get("icon")} \
-        if isinstance(role, dict) else None
-    return out
+def walk_choose(deep, luren_id, node_id, btn_index=-1, selection=None):
+    import encounter_story
+    return encounter_story.choose(deep, luren_id, node_id, btn_index, selection)
 
 
 # ── 事由（encounter 的「任务」文本）──────────────────────────────────────────
@@ -3313,6 +3252,111 @@ def task_of(deep, enc):
 COMMON_NODES = (73, 72)      # 原版顺序：先 73（通用），再 72（场景通用）
 
 
+def settle_suburb_activity(deep, activity, ctx=None):
+    """按原版活动流程执行一次围猎或垂钓。"""
+    import card_effects as ce
+    if activity not in ("hunting", "fishing"):
+        raise ValueError("unknown suburb activity")
+    uim = deep.get('UserInfoManager')
+    if not isinstance(uim, dict):
+        return {'ok': False, 'message': '未能读取皇帝资料，请重新载入存档。'}
+    month=max(0,min(11,int(uim.get("month") or 0)))
+    reports=[]
+    detail=""
+    if activity=="hunting":
+        if int(uim.get("tianqi") or 0)==2: return {"ok":False,"message":"道路泥泞，不适合围猎。"}
+        if int(uim.get("time") or 0)!=1: return {"ok":False,"message":"围猎只能在晌午进行。"}
+        reports.append(trigger_card_group(deep,64,mode="strict",ctx=ctx))
+        reports.append(trigger_card_group(deep,21,mode="strict",ctx=ctx))
+        stamina=[8,8,8,10,10,10,12,12,12,6,6,6][month]
+        ce.set_user_info(deep,"tineng",stamina,add=True,ctx=ctx)
+        ce.apply(deep,312,True,ctx=ctx)
+        ce.apply(deep,214,True,ctx=ctx)
+        ce.apply(deep,198,"weilie",ctx=ctx)
+        for ct in (2080,2001,2030,2384): _card_apply(deep,ct,True,factor_attr={"node":26},ctx=ctx)
+        sp=ce.apply(deep,593,True,ctx=ctx)
+        weights=[15,4,max(0,1+(sp if isinstance(sp,(int,float)) else 0))]
+        roll = _rng_static.random() * sum(weights)
+        if roll < weights[0]:
+            detail = f"围猎完成，体能增加 {stamina}。"
+        elif roll < weights[0] + weights[1]:
+            gain=_rng_static.choice([200,200,200,500,30,80,100,800,6000,400,300])+200
+            uim["qinglufang_jingfei"]=int(uim.get("qinglufang_jingfei") or 0)+gain
+            detail=f"猎物材料已送至青炉房，增加 {gain} 银两。"
+        else:
+            rows=list((_load("cd_danyao1__lianYao") or {}).values())
+            if rows:
+                item=_rng_static.choice(rows); bag=uim.setdefault("yaoCaiBag",[])
+                count=1+int(ce.apply(deep,1944,True,ctx=ctx) or 0)
+                found=next((x for x in bag if isinstance(x,dict) and int(x.get("id",-1))==int(item.get("id",-2))),None)
+                if found is None: bag.append({"id":item["id"],"num":count})
+                else: found["num"]=int(found.get("num") or 0)+count
+                detail=f"意外获得稀有药材【{item.get('name','药材')}】。"
+        reports.append(trigger_card_group(deep,22,mode="strict",ctx=ctx))
+    else:
+        if int(uim.get("tianqi") or 0)==2 and not _card_other_attr_entries(deep,2092): return {"ok":False,"message":"天气恶劣，不适合垂钓。"}
+        if int(uim.get("tili") or 0)<=5: return {"ok":False,"message":"体力不足，请先休息。"}
+        reports.append(trigger_card_group(deep,65,mode="strict",ctx=ctx))
+        uim["tili"]=int(uim.get("tili") or 0)-5
+        stamina=[6,6,8,8,8,10,10,10,12,12,12,6][month]
+        ce.set_user_info(deep,"tineng",stamina,add=True,ctx=ctx)
+        ce.apply(deep,198,"diaoyu",ctx=ctx)
+        fish=list((_load("cd_diaoyu__fish") or {}).values())
+        rate=int((_load("cd_diaoyu__cfg") or {}).get("0",{}).get("rate",20))
+        if _rng_static.randrange(100)>=max(0,min(100,rate)): fish=[]
+        if fish:
+            for row in fish: ce.apply(deep,1499,True,factor={"attrSign":row.get("id")},ctx=ctx)
+            weights=[max(0,int(row.get("rate",0))) for row in fish]
+            if sum(weights):
+                roll=_rng_static.random()*sum(weights)
+                row=fish[-1]
+                for candidate, weight in zip(fish,weights):
+                    if roll<weight:
+                        row=candidate
+                        break
+                    roll-=weight
+                book=uim.setdefault("fishTuJian",{})
+                rec=book.setdefault(str(row["id"]),{"weight":0,"long":0,"id":row["id"],"num":0})
+                rec["weight"]=max(int(rec.get("weight") or 0),_rng_static.randint(*row.get("weight",[5,20])))
+                rec["long"]=max(int(rec.get("long") or 0),_rng_static.randint(*row.get("long",[8,20])))
+                rec["num"]=int(rec.get("num") or 0)+1
+                detail=f"额外获得【{row.get('name','鱼')}】，已加入图鉴。"
+        choices=[(4,"钓到一些鱼，分与下人。"),(2,"意外钓上一盒珠宝，分与下人。"),(1,"意外钓上一些珍宝。"),(80,"意外钓上一些稀有药材。")]
+        roll=_rng_static.randrange(87); result=choices[-1][1]
+        for chance,label in choices:
+            if roll<chance: result=label; break
+            roll-=chance
+        if result=="意外钓上一盒珠宝，分与下人。": uim["qinglufang_jingfei"]=int(uim.get("qinglufang_jingfei") or 0)+_rng_static.choice([30,80,100,200,300,400,500])
+        elif result=="意外钓上一些珍宝。":
+            import street_story
+            data = ((deep.get('ItemManager') or {}).get('materialBag') or {}).get('dataMap') or []
+            if isinstance(data, dict):
+                data = list(data.values())
+            pool = [r for r in (data[6:12] if len(data) >= 12 else data)
+                    if isinstance(r, dict) and type(r.get('id')) is int]
+            if not pool:
+                pool = [r for r in _load('cd_material__item').values() if 6 <= r['id'] < 12]
+            item = _rng_static.choice(pool) if pool else None
+            if item and street_story.adjust(deep, {item['id']: 1}):
+                result += f"【{item['name']}】收入物资所。"
+            else:
+                result = '钓得材料，物资所账册有误，未能入库。'
+        elif result=="意外钓上一些稀有药材。":
+            rows=list((_load("cd_danyao1__lianYao") or {}).values())
+            if rows:
+                item=_rng_static.choice(rows); bag=uim.setdefault("yaoCaiBag",[])
+                count=1+int(ce.apply(deep,1944,True,ctx=ctx) or 0)
+                found=next((x for x in bag if isinstance(x,dict) and int(x.get("id",-1))==int(item.get("id",-2))),None)
+                if found is None: bag.append({"id":item["id"],"num":count})
+                else: found["num"]=int(found.get("num") or 0)+count
+                result+=f"【{item.get('name','药材')}】。"
+        detail=(detail+" " if detail else "")+result
+        for ct in (1498,1945): ce.apply(deep,ct,True,ctx=ctx)
+        for ct in (2001,2030): _card_apply(deep,ct,True,factor_attr={"node":18},ctx=ctx)
+        reports.append(trigger_card_group(deep,27,mode="strict",ctx=ctx))
+    uim["time"]=0
+    return {"activity":activity,"stamina":stamina,"detail":detail,"message":detail,"reports":reports}
+
 def enter_scene(deep, scene, ctx_role=None, rng=None, mode="strict", ctx=None):
     """进场景：跑通用节点 + 专有节点，出个体 encounter 列表。
 
@@ -3334,6 +3378,18 @@ def enter_scene(deep, scene, ctx_role=None, rng=None, mode="strict", ctx=None):
     if node:
         reports.append(trigger_card_group(deep, node, ctx_role=ctx_role,
                                           rng=rng, mode=mode, ctx=ctx))
+    return {"ok": True, "scene": scene, "palace": pid, "node": node,
+            "cards": reports, "encounters": scene_encounters(deep, scene, rng=rng)}
+
+
+def scene_encounters(deep, scene, rng=None):
+    """仅重算当下可见的见闻。不触发入场卡组、冷却、触碰或存档提交。"""
+    pid = palace_id_of(scene)
+    if pid is None:
+        return []
+    if rng is None:
+        user = deep.get('UserInfoManager') or {}
+        rng = random.Random(str((pid, user.get('huihe'), user.get('time'))))
     encs = luren_for_palace(deep, pid, rng=rng)
     for e in encs:
         e["task"] = task_of(deep, e)
@@ -3342,8 +3398,11 @@ def enter_scene(deep, scene, ctx_role=None, rng=None, mode="strict", ctx=None):
         else:
             r = _find_role(deep, e["role_id"]) if e.get("role_id") is not None else None
             e["narration"] = role_bio(r)
-    return {"ok": True, "scene": scene, "palace": pid, "node": node,
-            "cards": reports, "encounters": encs}
+    import encounter_story
+    encs = encounter_story.city_entries(deep, scene) + encs
+    if scene == 'yangxin':
+        encs = encounter_story.inbox(deep) + encs
+    return encs
 
 
 # ── 落档（唯一写档入口；其他函数只改内存 deep）───────────────────────────────

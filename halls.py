@@ -88,6 +88,13 @@ def tili(deep):
     return _num(((deep or {}).get("UserInfoManager") or {}).get("tili"))
 
 
+def _effective_gain(have, gain, cost):
+    """体力不够时按比例折算，至少一点。预览与正式用功共用。"""
+    if have < -cost:
+        return max(1, int(gain * have / -cost)), -have
+    return gain, cost
+
+
 def study(deep, hall_id, rng=None):
     """执行一次学习。
 
@@ -105,14 +112,10 @@ def study(deep, hall_id, rng=None):
     num, gain, cost, line = roll(hall_id, rng)
 
     # 体力不足：按剩余体力折算成效（原版无此分支，此处只为不产生负值）
-    need = -cost
     have = _num(uim.get("tili"))
     if have <= 0:
         return {"ok": False, "reason": "体力已尽，须先歇息（养心殿休息/睡一天）"}
-    if have < need:
-        # 体力不够：收获按比例缩水，最低 1 点
-        gain = max(1, int(gain * have / need)) if need else gain
-        cost = -have
+    gain, cost = _effective_gain(have, gain, cost)
 
     attr = h["attr"]
     cap = ROOT_ATTR_CAP.get(attr, 1000)
@@ -133,17 +136,45 @@ def study(deep, hall_id, rng=None):
 
 def halls_state(deep):
     """给界面：三座宫殿当前可学与否 + 玩家四维。"""
+    import actions
+    import timesys
     uim = (deep or {}).get("UserInfoManager") or {}
+    energy = tili(deep)
+    clock = actions.approval_clock(deep)
+    timing = clock["timing"]
     out = []
     for hid, h in HALLS.items():
         attr = h["attr"]
         cur = _num(uim.get(attr))
         cap = ROOT_ATTR_CAP.get(attr, 1000)
+        outcomes = [_effective_gain(energy, gain, roll - h["tili_base"])
+                    for roll, gain in enumerate(_GAIN)] if can_study(deep, hid) else []
+        gains = [min(cap - cur, gain) for gain, _ in outcomes]
+        costs = [-cost for _, cost in outcomes]
         out.append({
             "id": hid, "hall": h["hall"], "attr": attr, "attrName": h["name"],
             "value": cur, "cap": cap,
             "tiliBase": h["tili_base"],
-            "enough": _num(uim.get("tili")) > 0 and cur < cap,
+            "enough": bool(outcomes), "gain": [min(gains), max(gains)] if gains else [],
+            "cost": [min(costs), max(costs)] if costs else [],
+            "risk": bool(costs and max(costs) >= energy),
+            "reason": "体力已尽，须先恢复" if energy <= 0 else "属性已满" if cur >= cap else "",
+            "time": timing[timing["actions"]["palace_study"]],
         })
-    return {"tili": _num(uim.get("tili")), "tiliCap": ROOT_ATTR_CAP["tili"],
-            "halls": out}
+    rests = []
+    for action in ("xiuxi", "youyuan", "shuiyitian"):
+        intent = {"action": action}
+        trial = {"UserInfoManager": dict(uim)}
+        ok, info = actions._validate_rest(intent, trial)
+        if ok:
+            actions._apply_rest(intent, trial, info)
+        after = trial["UserInfoManager"]
+        changes = {label: after[key] - uim[key] for key, label in
+                   (("tili", "体力"), ("kuaile", "快乐"), ("jiankang", "健康"))
+                   if after.get(key) != uim.get(key)}
+        rests.append({"id": action, "changes": changes, "reason": "" if ok else info,
+                      "time": timing[timing["actions"][action]]})
+    return {"tili": energy, "tiliCap": clock["体力上限"], "phase": clock["时辰"],
+            "health": uim.get("jiankang"), "joy": uim.get("kuaile"), "rests": rests,
+            "faint": {"tili": timesys.FAINT_TILI, "health": timesys.FAINT_JIANKANG,
+                      "life": timesys.FAINT_SHouMING}, "halls": out}

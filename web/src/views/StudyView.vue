@@ -7,10 +7,7 @@
       <MemorialDesk />
     </header>
     <div class="body">
-      <p class="tip">
-        藏书阁增益文学、习武场增益武力、琴音楼增益才艺；每次用功耗体力，并占去本回合行事之时。
-        原版结果从八条际遇中随机取一：突飞猛进 +8、触类旁通 +6、有所领悟 +4、毫无所得 +0。
-      </p>
+      <p class="tip">修习与休憩 · {{ state.phase || '时辰待核' }} · 健康 {{ state.health ?? '未载' }} · 快乐 {{ state.joy ?? '未载' }}</p>
 
       <div class="tili">
         <span class="tl-k">体力</span>
@@ -25,7 +22,9 @@
         </button>
       </div>
 
-      <section class="cards">
+      <p v-if="state.halls.some(h => h.risk)" class="risk" role="status">体力不足时收益会缩水。若体力归零将晕倒，体力回到 {{ state.faint.tili }}，健康 {{ state.faint.health }}，寿元 {{ state.faint.life }}。可先赴养心殿恢复。</p>
+      <p v-else-if="state.halls.length && state.tili <= 0" class="risk" role="status">体力已尽，暂不能修习。可在下方查看恢复方式。</p>
+      <section class="cards" aria-label="修习与休憩代价对照">
         <div v-for="h in state.halls" :key="h.id" class="card">
           <div class="card-head">
             <span class="card-name">{{ h.hall }}</span>
@@ -34,17 +33,27 @@
           <div class="card-val">
             <b>{{ h.value }}</b><span class="cap"> / {{ h.cap }}</span>
           </div>
-          <div class="card-cost">每次约耗体力 {{ h.tiliBase }}～{{ h.tiliBase - 3 }}</div>
-          <button class="sbtn" :disabled="!h.enough || busy || actionOpen" @click="openStudy(h)">
+          <div class="card-cost">{{ h.reason || studyEffect(h) }}</div>
+          <div v-if="h.risk" class="risk">有晕倒风险</div>
+          <div :class="{risk:h.time?.cross_month}">{{ arrival(h.time) }}</div>
+          <button class="sbtn" :disabled="!h.enough || busy || actionOpen || loading || !!err" @click="openStudy(h)">
             {{ h.value >= h.cap ? '已至上限' : (state.tili <= 0 ? '体力已尽' : '用功') }}
           </button>
         </div>
+        <div v-for="r in state.rests" :key="r.id" class="card rest">
+          <span class="card-name">{{ restNames[r.id] }}</span>
+          <span>{{ r.reason || Object.entries(r.changes).map(([k,v]) => k + (v > 0 ? ' +' : ' ') + v).join(' · ') || '无额外回补' }}</span>
+          <span :class="{risk:r.time.cross_month}">{{ arrival(r.time) }}</span>
+          <router-link v-if="!r.reason" class="sbtn" :to="{path:'/yangxin',query:{rest:r.id}}">赴养心殿</router-link>
+        </div>
       </section>
+      <p class="tip">以上为本次行动的预计变化，已计入上限。跨月另行结算朝务。</p>
 
       <DirectAction v-model="actionOpen" :title="selectedHall ? '西殿 · ' + selectedHall.hall : '西殿 · 用功'"
                     :build-intent="buildStudyIntent" @settled="onSettled">
         <p v-if="selectedHall" class="study-confirm">
-          朕拟在{{ selectedHall.hall }}修习{{ selectedHall.attrName }}。每次用功会消耗体力，并占去一个时辰。
+          {{ selectedHall.hall }} · {{ studyEffect(selectedHall) }}。{{ arrival(selectedHall.time) }}。
+          <strong v-if="selectedHall.risk">体力归零会晕倒，损失健康和寿元。</strong>
         </p>
         <p class="study-confirm-note">先看拟办奏折，再由御笔朱批后施行。</p>
       </DirectAction>
@@ -70,17 +79,23 @@
 </template>
 
 <script setup>
-import { ref, computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { ref, computed, onBeforeUnmount, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import MemorialDesk from '../components/MemorialDesk.vue'
 import EmperorStats from '../components/EmperorStats.vue'
 import DirectAction from '../components/DirectAction.vue'
 import { getJSON, sceneUrl } from '../api'
+import { useGameSession } from '../game-session'
 
 // 背景跟当前用功的宫殿走：藏书阁/琴音楼是室内的雅处，习武场是露天的场子，
 // 三殿共用一张库房图会让人看不出在哪（原先前三殿一律 library + brightness .32）。
 const SCENE_BY_HALL = { cangshuge: 'library', xiwu: 'drillyard', qinyin: 'garden' }
 const route = useRoute()
+const game = useGameSession()
+const restNames = { xiuxi:'殿内休息', youyuan:'圆明园游园', shuiyitian:'睡上一整天' }
+const range = values => values[0] === values[1] ? values[0] : values.join('～')
+const studyEffect = h => h.cost?.length ? '耗体力 ' + range(h.cost) + ' · ' + h.attrName + ' +' + range(h.gain) : '收益待核'
+const arrival = t => t ? (t.steps === 1 ? '一时辰' : '一整天') + (t.cross_month ? ' · 跨月至下月' : ' · 至') + t.phase : '时辰待核'
 const hallId = ref('')
 const bg = computed(() => sceneUrl(SCENE_BY_HALL[hallId.value] || 'library'))
 const backTo = { path: '/palace', query: { hall: 'xidian' } }
@@ -113,7 +128,8 @@ async function load() {
   try {
     const j = await getJSON('/api/state/halls', { signal })
     if (disposed || generation !== loadGeneration) return
-    state.value = { tili: j.tili, tiliCap: j.tiliCap, halls: j.halls || [] }
+    if (!j.ok) throw new Error(j.error || '进度待核')
+    state.value = j
   } catch (e) {
     if (disposed || generation !== loadGeneration || e.name === 'AbortError') return
     err.value = '读取失败：' + (e.message || e)
@@ -165,9 +181,25 @@ async function onSettled(ev) {
       faint: c['晕倒'] || '',
       faintLines }
   }
-  await load()
+  // 有版本号的准奏由存档版本变化统一刷新。旧版回执仍需主动重读。
+  if (ev.resp?.rev == null) await load()
 }
-onMounted(load)
+watch([() => game.active, () => game.activeSave?.rev], ([slot], old) => {
+  if (old && old[0] !== slot) {
+    state.value = { tili:0, tiliCap:100, halls:[] }
+    last.value = selectedHall.value = null
+    actionOpen.value = false
+  }
+  // 先等存档列表，避免启动时无档和有档各读一次，覆盖第一次失败的重试入口。
+  if (!slot) {
+    ++loadGeneration
+    loadController?.abort()
+    loading.value = false
+    err.value = ''
+    return
+  }
+  load()
+}, {immediate:true})
 onBeforeUnmount(() => {
   disposed = true
   loadGeneration++
@@ -195,7 +227,12 @@ onBeforeUnmount(() => {
 .tl-bar i { display: block; height: 100%;
   background: linear-gradient(90deg, #8a6a24, #d8b45c); transition: width .3s; }
 .tl-v { color: var(--ink); font-size: .8rem; min-width: 5em; text-align: right; }
-.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; }
+.cards { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:1rem; color:var(--ink); font-size:14px; line-height:1.55; }
+.cards .card-cost { font-size:14px; color:inherit; }
+.cards .sbtn { display:grid; place-items:center; margin-top:auto; min-height:44px; text-decoration:none; }
+.risk { color:#ffc3a1; background:#321c12; padding:.25rem .45rem; line-height:1.6; }
+.cards .rest { background:#1c281fe6; }
+@media(max-width:740px) { .cards { grid-template-columns:1fr; gap:.5rem; } }
 .card { background: rgba(20,16,12,.72); border: 1px solid rgba(201,164,92,.28);
   border-radius: 4px; padding: .9rem 1rem; display: flex; flex-direction: column; gap: .5rem; }
 .card-head { display: flex; justify-content: space-between; align-items: baseline; }

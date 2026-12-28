@@ -17,29 +17,50 @@
         <!-- 西市：原版货品表直达采买拟办 -->
         <div v-if="subPanel.key === 'market'" class="goods">
           <button v-for="g in GOODS" :key="g.id" class="goods-btn"
-                  @click="buyGo(g)">{{ g.name }} · {{ g.cost }}两</button>
+                  @click="buyGo(g)">{{ g.name }} · {{ g.cost }}两 · 在库 {{ warehouse?.items?.[g.id] ?? 0 }}</button>
+        </div>
+        <!-- 东市：已接入货仓回购。价格与库存由后端市场快照提供，成交仍需御批。 -->
+        <div v-if="subPanel.key === 'east'" class="goods market-trade">
+          <p v-if="marketLoading" class="tip">正在查点东市货单…</p>
+          <p v-else-if="marketError" class="tip" role="alert">{{ marketError }} <button class="goods-btn" @click="loadMarket">重新读取货单</button></p>
+          <p v-else-if="!market.length" class="tip">内库暂无可售货品。可先去西市采买，再回东市出售。</p>
+          <template v-else>
+            <button v-for="g in market" :key="g.id" class="goods-btn"
+                    :disabled="!g.stock" @click="sellGo(g)">
+              {{ g.name }} · 回购 {{ Number(g.price ?? g.cost ?? 0).toLocaleString() }}两 · 在库 {{ g.stock }}
+            </button>
+          </template>
         </div>
         <div v-if="subPanel.key === 'inn'" class="goods">
           <button class="goods-btn" :disabled="!innReady" @click="intelGo(0)">{{ innReady ? '迎见外域士子' : '外域来客尚需 ' + innCooldown + ' 回合' }}</button>
           <button class="goods-btn" :disabled="!innReady" @click="intelGo(1)">{{ innReady ? '迎见外域女学者' : '驿馆暂未有新来客' }}</button>
         </div>
+        <p v-if="subPanel.key === 'inn' && inn" class="tip">{{ innReady ? '已有新客候见' : '下次来客在第 ' + inn.next_at + ' 回合，尚余 ' + innCooldown + ' 回合。' }}</p>
         <div v-if="subPanel.key === 'inn' && visitors.length" class="visitor-list">
-          <router-link v-for="visitor in visitors" :key="visitor.id" class="visitor-card"
-                       :to="{ path: '/chat/role:' + visitor.id, query: { from: 'city', panel: 'inn', scene: 'city_gate' } }">
-            <Portrait :candidates="portraitCandidates(visitor.id, visitor.icon)" :name="visitor.name" state="selected" />
-            <span class="visitor-info"><strong>{{ visitor.name }}</strong><small>{{ visitor.sex === 1 ? '女学者' : '士子' }} · {{ visitor.intro || '驿馆来客' }}</small></span>
-            <span class="visitor-action">召见 ›</span>
-          </router-link>
+          <article v-for="visitor in visitors" :key="visitor.id">
+            <router-link :id="'inn-guest-' + visitor.id" class="visitor-card"
+              :to="{ path: '/chat/role:' + visitor.id, query: { from: 'city', panel: 'inn', scene: 'city_gate', person: visitor.id, slot: game.active } }">
+              <Portrait :candidates="portraitCandidates(visitor.id, visitor.icon)" :name="visitor.name" state="selected" />
+              <span class="visitor-info"><strong>{{ visitor.name }} · {{ visitor.id }}</strong><small>{{ visitor.sex === 1 ? '女学者' : '士子' }} · {{ visitor.intro || '驿馆来客' }}</small></span>
+              <span class="visitor-action">召见 ›</span>
+            </router-link>
+            <div v-if="visitor.available" class="goods">
+              <router-link class="goods-btn go" :to="innDutyRoute(visitor, game.active)">去查案</router-link>
+              <router-link class="goods-btn go" :to="innDutyRoute(visitor, game.active, true)">派系差事</router-link>
+            </div>
+            <p v-else class="tip">{{ dutyText(visitor.duty) }}</p>
+          </article>
         </div>
         <!-- 军营/太学/郊外：直达阁臣 -->
         <div v-if="subPanel.direct" class="goods">
-          <button class="goods-btn" @click="directGo(subPanel.direct)">前往问话</button>
+          <button ref="directButton" class="goods-btn" @click="directGo(subPanel.direct)">前往问话</button>
         </div>
         <!-- 路人场合：亲赴（进路由即 sceneEnter，个体条浮于下方） -->
         <div v-if="subPanel.go" class="goods">
           <router-link class="goods-btn go" :to="subPanel.go">{{ subPanel.goLabel || '亲赴' }}</router-link>
         </div>
       </div>
+      <SceneFold name="city" class="city-streets" label="京城各处" :count="subs.length">
       <div class="subs">
         <button v-for="s in subs" :key="s.key" class="sub" :class="{ off: !s.open }" @click="enter(s)">
           <span class="sub-name">{{ s.name }}</span>
@@ -47,9 +68,11 @@
           <span v-if="!s.open" class="soon">未开</span>
         </button>
       </div>
+      </SceneFold>
       <!-- 江湖线：人物 / 武林榜 / 风闻。原版这三块都挂在京城的 jingCheng_RoleMap
            与 jiangHuChuanWen 上，故入口放在京城而非紫禁城。 -->
       <p v-if="loadError" class="panel-error" role="alert">{{ loadError }} <button class="goods-btn" @click="loadEconomy">重新读取</button></p>
+      <SceneFold name="jianghu" label="江湖" :count="3">
       <div class="jianghu">
         <button class="jh" @click="$router.push('/city/people')">
           <span class="sub-name">市井人物</span>
@@ -64,6 +87,7 @@
           <span class="sub-desc">百晓生 · 传闻</span>
         </button>
       </div>
+      </SceneFold>
     </div>
     <DirectAction v-model="marketOpen" title="西市 · 采买"
                   :build-intent="buildPurchase" @settled="onEconomyActionSettled">
@@ -80,11 +104,20 @@
         <p>此举不耗银两，需御笔准奏。下位来客按游戏回合轮候。</p>
       </div>
     </DirectAction>
+    <DirectAction :key="'sale:' + game.active" v-model="sellOpen" title="东市 · 出售货品"
+                  :build-intent="buildSale" @settled="onEconomyActionSettled">
+      <div v-if="selectedSale" class="transaction">
+        <p>{{ selectedSale.name }} · 一件 · 预计回收 {{ Number(selectedSale.price ?? selectedSale.cost ?? 0).toLocaleString() }} 两</p>
+        <p>当前库存 {{ selectedSale.stock }} 件 · 朱批后扣除内库货品，银两入国库。</p>
+        <p>实际价格与库存由存档再次核验，若货单已变会要求重新拟办。</p>
+      </div>
+    </DirectAction>
   </div>
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { innDutyRoute, dutyText } from '../inn'
 import { useRoute, useRouter } from 'vue-router'
 import MemorialDesk from '../components/MemorialDesk.vue'
 import EmperorStats from '../components/EmperorStats.vue'
@@ -92,10 +125,15 @@ import DirectAction from '../components/DirectAction.vue'
 import { getJSON, portraitCandidates, sceneUrl } from '../api'
 import { useGameSession } from '../game-session'
 import Portrait from '../components/Portrait.vue'
+import SceneFold from '../components/SceneFold.vue'
 
 const router = useRouter()
 const route = useRoute()
 const game = useGameSession()
+const directButton = ref(null)
+onMounted(() => {
+  if (route.query.slot === game.active && route.query.entry === 'direct') directButton.value?.focus()
+})
 
 // 京城街景：原先借用 court.jpg（朝堂旧图）顶替，注释说"京城街景图待补"。
 // 但 city.jpg 其实早就在素材里了，只是没接上——直接用真图。
@@ -106,9 +144,14 @@ const inn = ref(null)
 const visitors = ref([])
 const loadError = ref('')
 const marketOpen = ref(false)
+const sellOpen = ref(false)
 const innOpen = ref(false)
 const selectedGoods = ref(null)
+const selectedSale = ref(null)
 const selectedSex = ref(0)
+const market = ref([])
+const marketLoading = ref(false)
+const marketError = ref('')
 const economyText = computed(() => {
   if (money.value == null || !warehouse.value || !inn.value) return '正在查点国库与京城事务…'
   const stock = warehouse.value.used || 0
@@ -118,16 +161,46 @@ const economyText = computed(() => {
 const innReady = computed(() => Boolean(inn.value?.ready))
 const innCooldown = computed(() => Number(inn.value?.cooldown || 0))
 
+let economyRequest = 0
+let marketRequest = 0
+let returning = true
+onBeforeUnmount(() => { economyRequest++; marketRequest++ })
+async function loadMarket() {
+  const generation = ++marketRequest, slot = game.active
+  marketLoading.value = true
+  marketError.value = ''
+  try {
+    const result = await getJSON('/api/city/market')
+    if (generation !== marketRequest || slot !== game.active) return
+    if (!result?.ok) throw new Error(result?.error || '东市货单读取失败')
+    market.value = Array.isArray(result.goods) ? result.goods : []
+  } catch (error) {
+    if (generation === marketRequest && slot === game.active) {
+      market.value = []
+      marketError.value = error.message || '东市货单读取失败'
+    }
+  } finally {
+    if (generation === marketRequest && slot === game.active) marketLoading.value = false
+  }
+}
 async function loadEconomy() {
+  const generation = ++economyRequest, slot = game.active
   loadError.value = ''
   try {
     const result = await getJSON('/api/city/economy')
+    if (generation !== economyRequest || slot !== game.active) return
     if (!result.ok) throw new Error(result.error || '京城账册读取失败')
     money.value = result.money
     warehouse.value = result.warehouse
     inn.value = result.inn
     visitors.value = Array.isArray(result.visitors) ? result.visitors : []
+    if (returning && route.query.slot === game.active && route.query.person && route.query.panel === 'inn') {
+      await nextTick()
+      if (generation === economyRequest) document.getElementById('inn-guest-' + route.query.person)?.focus()
+    }
+    returning = false
   } catch (error) {
+    if (generation !== economyRequest || slot !== game.active) return
     loadError.value = error.message || '京城账册读取失败'
   }
 }
@@ -152,10 +225,10 @@ const subPanel = ref(null)
 
 const SUB_DETAIL = {
   market: { head: '西市 · 采买', body: '选择货品后奏请采买。朱批后从国库扣款，货品写入内库，受现银与货仓空位限制。', go: '/xishi', goLabel: '亲赴西市（见闻）' },
-  east:   { head: '东市 · 商铺', body: '街面繁华，贸易兴隆。商铺经营功能分期。', go: '/dongshi', goLabel: '亲赴东市（见闻）' },
+  east:   { head: '东市 · 商铺', body: '选择已入库货品出售。买卖价格与库存以当前存档为准，成交须经御批。', go: '/dongshi', goLabel: '亲赴东市（见闻）' },
   inn:    { head: '驿馆 · 外域来客', body: '每十二个游戏回合可接纳一位外域学者。御批后正式收入随从府，并记下次来客时刻。驿馆不收费用。', go: '/yiguan', goLabel: '亲至驿馆（见闻）' },
-  camp:   { head: '军营 · 操训', body: '检阅禁军、整训武备。直达兵部问军务。', direct: { role: 'bingbu', say: '朕至军营阅操，京营兵马操练如何' } },
-  taixue: { head: '太学 · 荐才', body: '临雍讲学、访求贤才。直达丞相问荐才。', direct: { role: 'chancellor', say: '朕幸太学，可有可荐之才否' } },
+  camp:   { head: '军营 · 操训', body: '查阅各城驻军，调兵补充军团，或召兵部尚书问话。', go:'/map', goLabel:'检阅军团与补兵', direct: { role: 'bingbu', say: '朕至军营阅操，京营兵马操练如何' } },
+  taixue: { head: '太学 · 荐才', body: '荐任新科进士或其他朝臣，也可召丞相问话。', go:'/court?panel=libu', goLabel:'入吏部荐才', direct: { role: 'chancellor', say: '朕幸太学，可有可荐之才否' } },
   suburb: { head: '郊外 · 历练', body: '围猎演武、皇子历练。直达丞相询历练之议。', go: '/suburb', goLabel: '亲赴郊外（见闻）', direct: { role: 'chancellor', say: '朕欲幸郊外围猎，皇子历练可有章程' } },
   lifo:   { head: '礼佛寺 · 祈福', body: '上香礼佛、祈福禳灾。直达司礼监问佛事。', direct: { role: 'taijian', say: '朕欲幸礼佛寺上香祈福，可齐备否' } },
   lihua:  { head: '梨花苑 · 曲艺', body: '听曲赏艺、微服游赏。直达司礼监问曲艺。', direct: { role: 'taijian', say: '梨花苑近日曲艺如何？朕欲微服一观' } },
@@ -170,6 +243,18 @@ const GOODS = [
   { id: 5, name: '瓷器', cost: 831 }, { id: 6, name: '工艺品', cost: 1212 },
 ]
 subs.value.forEach(s => { if (SUB_DETAIL[s.key]) s.open = true })
+watch(() => game.active, () => {
+  visitors.value = []
+  money.value = warehouse.value = inn.value = null
+  market.value = []
+  marketError.value = ''
+  marketLoading.value = false
+  marketRequest++
+  innOpen.value = marketOpen.value = sellOpen.value = false
+  selectedSale.value = null
+  returning = false
+  if (route.query.panel === 'east') loadMarket()
+})
 watch(() => [game.active, game.activeSave?.rev], loadEconomy, { immediate: true })
 
 function enter(s) {
@@ -190,9 +275,14 @@ watch(() => route.query.panel, panel => {
   const key = typeof panel === 'string' ? panel : ''
   if (key && SUB_DETAIL[key]) subPanel.value = { key, ...SUB_DETAIL[key] }
   else if (!key) subPanel.value = null
+  if (key === 'east') loadMarket()
+  else {
+    marketRequest++
+    marketLoading.value = false
+  }
 }, { immediate: true })
 
-// 西市与驿馆由明确意图进入御批，保留所选货品编号与人物性别。
+// 京城交易与驿馆事务由明确意图进入御批，保留所选货品编号与人物性别。
 function buyGo(g) {
   selectedGoods.value = g
   marketOpen.value = true
@@ -201,17 +291,27 @@ function intelGo(sex) {
   selectedSex.value = sex
   innOpen.value = true
 }
+function sellGo(g) {
+  selectedSale.value = g
+  sellOpen.value = true
+}
 const buildPurchase = () => selectedGoods.value
   ? { action: 'caipan_buy', agent: 'taijian', goods_id: selectedGoods.value.id, count: 1,
       rationale: '西市采买' + selectedGoods.value.name + '一件' }
   : null
 const buildInnVisitor = () => ({ action: 'yiguan_intel', agent: 'taijian', sex: selectedSex.value,
   rationale: '迎接驿馆外域来客入随从府' })
+const buildSale = () => selectedSale.value
+  ? { action: 'caipan_sell', agent: 'taijian', goods_id: selectedSale.value.id, count: 1,
+      rationale: '东市出售' + selectedSale.value.name + '一件' }
+  : null
 async function onEconomyActionSettled(event) {
-  if (event?.op === 'approve') await loadEconomy()
+  if (event?.op === 'approve') {
+    await Promise.all([loadEconomy(), loadMarket()])
+  }
 }
 function directGo(d) {
-  const query = { from: 'city', say: d.say }
+  const query = { from: 'city', say: d.say, entry: 'direct', slot: game.active }
   const panel = subPanel.value?.key || route.query.panel
   if (typeof panel === 'string' && panel) query.panel = panel
   router.push({ path: '/chat/' + d.role, query })
@@ -219,7 +319,7 @@ function directGo(d) {
 </script>
 
 <style scoped>
-.scene-page { height: 100vh; display: flex; flex-direction: column;
+.scene-page { height: 100%; min-height: 0; display: flex; flex-direction: column;
   color: var(--ink); font-family: var(--font-song, "STSong", serif); }
 
 .topbar { display: flex; align-items: center; gap: 1rem; padding: .5rem 1.2rem; }
@@ -292,4 +392,15 @@ function directGo(d) {
 .jh .sub-name { font-size: .98rem; letter-spacing: .18em; color: #a8c6dc;
   text-shadow: 0 1px 6px rgba(0,0,0,.9); }
 .jh .sub-desc { font-size: .76rem; color: var(--ink-dim); }
+.city .scene-fold { max-width:1080px; align-self:center; }
+.city-streets { margin-top:auto; margin-bottom:10px; }
+.city .subs,.city .jianghu { margin:0; grid-template-columns:repeat(3,minmax(0,1fr)); padding-bottom:0; }
+.city .sub,.city .jh,.city .goods-btn,.city .sub-close { min-height:44px; }
+@media(max-width:600px) {
+  .city .subs { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .city .jianghu { gap:8px; }
+  .city .jh { padding:10px 4px; }
+  .city .jh .sub-name { font-size:14px; letter-spacing:.04em; }
+  .city .jh .sub-desc { display:none; }
+}
 </style>

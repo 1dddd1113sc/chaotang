@@ -49,8 +49,13 @@ const router = createRouter({
     { path: '/wulin', component: WulinView, meta: { title: '武林' } },          // 江湖武林榜（wuLinLv/ruChaoLv）
     { path: '/rumor', component: RumorView, meta: { title: '风闻' } },          // 江湖风闻（jiangHuChuanWen）
     // 路人场合（原版 luren palace 层）：进路由即 sceneEnter，个体条自动浮现
+    { path: '/palace-notes', component: OutSceneView, props: { sceneKey: 'notes' }, meta: { title: '内廷见闻' } },
+    { path: '/baique', component: OutSceneView, props: { sceneKey: 'baique' }, meta: { title: '无时之阙 · 白' } },
+    { path: '/heique', component: OutSceneView, props: { sceneKey: 'heique' }, meta: { title: '无时之阙 · 黑' } },
     { path: '/garden', component: OutSceneView, props: { sceneKey: 'garden' }, meta: { title: '御花园' } },
     { path: '/suburb', component: OutSceneView, props: { sceneKey: 'suburb' }, meta: { title: '郊外' } },
+    { path: '/hunting', component: OutSceneView, props: { sceneKey: 'hunting' }, meta: { title: '狩猎场' } },
+    { path: '/fishing', component: OutSceneView, props: { sceneKey: 'fishing' }, meta: { title: '河畔钓鱼' } },
     { path: '/dongshi', component: OutSceneView, props: { sceneKey: 'dongshi' }, meta: { title: '东市' } },
     { path: '/xishi', component: OutSceneView, props: { sceneKey: 'xishi' }, meta: { title: '西市' } },
     { path: '/yipinlou', component: OutSceneView, props: { sceneKey: 'yipinlou' }, meta: { title: '一品楼' } },

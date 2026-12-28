@@ -78,6 +78,25 @@ class LLMError(RuntimeError):
     """LLM 调用失败。"""
 
 
+class GenerationCancelled(LLMError):
+    """主动停止不应触发备用模型重做口谕。"""
+
+
+def _completed_choice(choice):
+    """普通响应和两个流式通道都拒绝中断、截断或被过滤的生成结果。"""
+    reason = choice.get("finish_reason")
+    if reason and reason not in ("stop", "tool_calls", "function_call"):
+        raise LLMError("模型未完整生成本轮回复")
+    return bool(reason)
+
+
+def response_mode(client, result):
+    """本次回复的实际来源。冷却刚结束时，客户端当前通道可能已经切回主模型。"""
+    if (getattr(result, "raw", None) or {}).get("rule"):
+        return "rule"
+    return getattr(client, "mode", type(client).__name__)
+
+
 # ============================================================
 # 抽象基类
 # ============================================================
@@ -220,6 +239,7 @@ class OpenAICompat(LLMClient):
             choices = payload.get("choices") or []
             if not choices:
                 raise LLMError("响应无 choices: " + json.dumps(payload, ensure_ascii=False)[:200])
+            _completed_choice(choices[0])
             msg = choices[0].get("message") or {}
             text = msg.get("content")
             if text is None:
@@ -290,6 +310,7 @@ class OpenAICompat(LLMClient):
         slots: dict[int, dict] = {}
         usage: dict = {}
         model = self.model
+        complete = False
 
         try:
             with urllib.request.urlopen(req, timeout=self.timeout, context=_ssl_context()) as resp:
@@ -299,16 +320,20 @@ class OpenAICompat(LLMClient):
                         continue
                     payload = line[5:].strip()
                     if payload == "[DONE]":
+                        complete = True
                         break
                     try:
                         chunk = json.loads(payload)
                     except Exception:
                         continue
+                    if chunk.get("error"):
+                        raise LLMError("模型返回流式错误")
                     if chunk.get("model"):
                         model = chunk["model"]
                     if chunk.get("usage"):
                         usage = chunk["usage"]
                     for ch in chunk.get("choices") or []:
+                        complete = _completed_choice(ch) or complete
                         d = ch.get("delta") or {}
                         piece = d.get("content")
                         if isinstance(piece, str) and piece:
@@ -340,6 +365,8 @@ class OpenAICompat(LLMClient):
         except Exception as e:
             raise LLMError(f"流式调用异常: {e}") from e
 
+        if not complete:
+            raise LLMError("生成途中连接中断，请重试")
         return ChatResult(
             text="".join(text_parts),
             model=model,
@@ -547,6 +574,7 @@ class GatewayLLM(OpenAICompat):
         parts: list[str] = []
         slots: dict[int, dict] = {}
         usage: dict = {}
+        complete = False
         try:
             with urllib.request.urlopen(req, timeout=self.timeout, context=_ssl_context()) as resp:
                 for raw in resp:
@@ -555,6 +583,7 @@ class GatewayLLM(OpenAICompat):
                         continue
                     payload = line[5:].strip()
                     if payload == "[DONE]":
+                        complete = True
                         break
                     try:
                         chunk = json.loads(payload)
@@ -565,6 +594,7 @@ class GatewayLLM(OpenAICompat):
                     if chunk.get("usage"):
                         usage = chunk["usage"]
                     for ch in chunk.get("choices") or []:
+                        complete = _completed_choice(ch) or complete
                         d = ch.get("delta") or {}
                         piece = d.get("content")
                         if isinstance(piece, str) and piece:
@@ -595,6 +625,8 @@ class GatewayLLM(OpenAICompat):
             raise LLMError(f"gateway 连接失败: {e.reason}") from e
         except Exception as e:
             raise LLMError(f"gateway 流式异常: {e}") from e
+        if not complete:
+            raise LLMError("生成途中连接中断，请重试")
         return ChatResult(
             text="".join(parts), model=self.model,
             prompt_tokens=int(usage.get("prompt_tokens") or 0),
@@ -844,9 +876,72 @@ def _selection_order(question, deep):
             "rationale": f"奉陛下口谕，拟为{name}{harem.DECISIONS[op]}"}
 
 
+def _named_person(deep, name):
+    if name in ("他", "她", "此人", "这位", "那位", "他们", "全部", "众人"):
+        return None
+    roles = (deep.get("roleManagr") or {}).get("dataMap") or []
+    people = [r for r in roles if isinstance(r, dict) and r.get("name") == name]
+    return people[0] if len(people) == 1 and type(people[0].get("id")) is int else None
+
+
+def _royal_rite_order(question, deep):
+    """按当前礼单解析一项具名选择。婚配不按序号猜人，手动择师须报全名。"""
+    import royal_story
+
+    match = re.fullmatch(r"(?:请|传旨|拟请|拟)?为(.+?)(?:办理|拟办|办)(.+)", question)
+    if not match:
+        return None
+    name, request = match.groups()
+    child = _named_person(deep, name)
+    if not child:
+        return None
+    for op in royal_story.due(deep, child):
+        title = royal_story.TITLES[op]
+        if not request.startswith(title):
+            continue
+        event = royal_story.describe(deep, child, op)
+        option = request[len(title):].lstrip("，,、 ")
+        for code, label in event["choices"].items():
+            args = {}
+            if code == "manual":
+                teacher = re.fullmatch(r"(?:手动安排|延请)(.+?)(?:为师)?", option)
+                person = teacher and _named_person(deep, teacher[1])
+                if not person:
+                    continue
+                args.update(teacher=person["id"], teacher_name=person["name"])
+            elif op in ("marry", "remarry"):
+                # 姓名取本轮婚书，不接受只说「第一位」或只选仪程。
+                parts = label.split(" · ")
+                if len(parts) != 3:
+                    continue
+                verb, spouse, _age = parts
+                wedding = re.fullmatch(r"(?:赐婚|" + re.escape(verb) + r")[ ·]*" + re.escape(spouse)
+                                       + r"[，,、 ](礼部筹备|亲自操办)", option)
+                if not wedding:
+                    continue
+                args["wedding"] = "court" if wedding[1] == "礼部筹备" else "personal"
+            elif op == "title":
+                grant = re.fullmatch(r"(?:册封为|封为|封号)([一-鿿]{1,4}?)王?", option)
+                if not grant or option.endswith(("吗", "么", "呢", "如何", "可否", "好不好")):
+                    continue
+                args["title"] = grant[1]
+            elif option not in (label, label.split(" · ")[0]) and not (op == "draw" and not option):
+                continue
+            return {"action": "royal_rite", "target_role": child["id"], "target_name": name,
+                    "op": op, "choice": code, **args, "rationale": f"奉陛下口谕，{question}"}
+    return None
+
+
 def _zongren_order(question, deep):
     """完整单项口谕只接受原始名册中唯一的全名，资格交由动作层核验。"""
-    question = question.rstrip("。！!")
+    question = question.strip().rstrip("。！!")
+    guide = re.fullmatch(r"(?:请|传旨|拟请|拟)?宗人府议(?:事)?(择师|课程|立储|继位)", question)
+    if guide:
+        return {"action": "zongren", "op": guide[1]}
+    if "办" in question:
+        rite = _royal_rite_order(question, deep)
+        if rite:
+            return rite
     match = re.fullmatch(
         r"(?:请|传旨|拟请|拟)?(?:为(?P<child>.+?)延请(?P<teacher>.+?)为师)", question)
     if match is None:
@@ -858,42 +953,78 @@ def _zongren_order(question, deep):
         action = "lichu"
     if match is None:
         return None
-    roles = (deep.get("roleManagr") or {}).get("dataMap") or []
     ids = {}
     for field, name in match.groupdict().items():
-        if name in ("他", "她", "此人", "这位", "那位", "他们", "全部", "众人"):
+        person = _named_person(deep, name)
+        if not person:
             return None
-        people = [role for role in roles if isinstance(role, dict) and role.get("name") == name]
-        if len(people) != 1:
-            return None
-        ids[field] = people[0].get("id")
-    intent = {"action": action, "target_role": ids["child"],
+        ids[field] = person["id"]
+    intent = {"action": action, "target_role": ids["child"], "target_name": match["child"],
               "rationale": f"奉陛下口谕，{question}"}
     if action == "zeshi":
         intent["teacher"] = ids["teacher"]
+        intent["teacher_name"] = match["teacher"]
     return intent
+
+
+def _mentioned_names(question, deep):
+    roles = (deep.get("roleManagr") or {}).get("dataMap") or []
+    names = {role["name"] for role in roles
+             if isinstance(role, dict) and isinstance(role.get("name"), str)
+             and role["name"] and role["name"] in question}
+    # 「明远」不能误召「明」，但「明和明远」是两人，须保留两条记录。
+    mentioned = set()
+    for name in sorted(names, key=lambda item: (-len(item), item)):
+        if name in question:
+            mentioned.add(name)
+            question = question.replace(name, "\0")
+    return mentioned
+
+
+def _military_brief(question, role, deep):
+    """同一份月账口径，按现任职分说明不同风险。"""
+    if not any(term in question for term in ("军费", "军饷", "兵饷", "军额", "兵额", "养兵", "军务近况")):
+        return None
+    import actions
+    from . import tools
+
+    profile = actions.permission_profile(role, deep)
+    advice = {
+        "chancellor": "臣请先核季度收支，再定增兵之数。若只看眼前库银，来季俸饷与赈济恐难两全。",
+        "bingbu": "臣请先查各军缺额，优先补足前线。若从城中调兵过多，守城便有空虚之虞。",
+    }.get(profile)
+    if advice:
+        result = tools.get_fact("军费", state_provider=lambda: deep)
+        return result.get("军费", "军费账册未能核实。"), advice
+    return None
+
+
+def _zongren_clarification(question, deep):
+    from . import tools
+    import actions
+
+    mentioned = _mentioned_names(question, deep)
+    if not any(child.get("name") in mentioned for child in actions.zongren_children(deep)):
+        return ""
+    names = tools.royal_names_to_confirm(deep, mentioned)
+    if names:
+        return "、".join(names) + "有同名记录，请先到宗人府名册核对具体人选，再择本人办理。"
+    return ""
 
 
 def _zongren_answer(question, deep, state_provider):
     """史官从宗人府事实工具呈报，缺载与歧义均保留。"""
     from . import tools
 
-    roles = (deep.get("roleManagr") or {}).get("dataMap") or []
-    names = {role["name"] for role in roles
-             if isinstance(role, dict) and isinstance(role.get("name"), str)
-             and role["name"] and role["name"] in question}
-    if names:
-        longest = max(names, key=len)
-        names = {name for name in names if name == longest or name not in longest}
+    names = _mentioned_names(question, deep)
     teaching = any(word in question for word in ("师傅", "老师", "择师", "延师", "可聘", "授业"))
-    royal = any(word in question for word in ("皇子", "皇女", "公主", "皇嗣", "皇孙", "宗人府", "宗室", "立储", "太子"))
+    royal = any(word in question for word in ("皇子", "皇女", "公主", "皇嗣", "皇孙", "宗人府", "宗室", "立储", "太子", "储君"))
+    rites = any(word in question for word in ("礼单", "礼仪", "抓周", "入学", "加冠", "成人礼", "议婚",
+                                               "婚配", "赐婚", "续弦", "封王", "封号", "书房争执"))
     if names:
         results = [tools.query_zongren(name=name, state_provider=state_provider) for name in sorted(names)]
-        entries = [row for result in results for row in result.get("皇嗣", [])]
+        entries = [row for result in results for row in result.get("皇嗣", []) if row["姓名"] in names]
         if entries:
-            if any(sum(isinstance(role, dict) and role.get("name") == name for role in roles) != 1
-                   for name in names):
-                return "宗人府查到同名记录，请先在名册中核定具体人选，再据实呈报。"
             lines = []
             seen = set()
             for row in entries:
@@ -904,10 +1035,22 @@ def _zongren_answer(question, deep, state_provider):
                 cultivation = "培养未载" if row["培养"] is None else f"培养{row['培养']}"
                 lines.append(f"{row['姓名']}，{row['身份']}，{age}，{row['师傅']}，{cultivation}。"
                              f"择师所录为{row['择师']}，立储所录为{row['立储']}。")
+                if rites:
+                    events = row["礼单"]["events"]
+                    lines.append("当前礼单有" + "、".join(
+                        item["title"] + "（" + "、".join(item["choices"].values()) + "）"
+                        for item in events) + "。" if events else "当前暂无待办礼仪。")
+                    if events:
+                        lines.append("请明示「为姓名办理礼名，所选一项」，手动安排须写明师傅全名，婚配须点明人选与仪程，封王须明示封号。")
             return "臣据宗人府名册呈报。" + "".join(lines)
+    if rites:
+        facts = tools.query_zongren(affair="礼仪", state_provider=state_provider)
+        return ("宗人府礼单本页在册有" + "、".join(
+            row["姓名"] + "（" + "、".join(item["title"] for item in row["礼单"]["events"]) + "）"
+            for row in facts["皇嗣"]) + "。请点明全名查阅选项。" if facts["皇嗣"] else "宗人府当前暂无待办礼仪。")
     if not royal and not teaching:
         return ""
-    affair = "立储" if any(word in question for word in ("立储", "太子")) else ""
+    affair = "立储" if any(word in question for word in ("立储", "太子", "储君")) else ""
     facts = tools.query_zongren(affair=affair, state_provider=state_provider)
     if teaching and not royal:
         teachers = facts["可聘师傅"]
@@ -919,8 +1062,12 @@ def _zongren_answer(question, deep, state_provider):
         return f"臣查得可聘师傅共{facts['可聘师傅总数']}人，本页为" + "、".join(descriptions) + "。延请何人须候陛下御批。"
     entries = facts["皇嗣"]
     if affair:
+        def candidate(row):
+            training = "未载" if row["培养"] is None else str(row["培养"])
+            return f"{row['姓名']}（{row['身份']}，培养{training}）"
+
         return (f"臣查得可立储人选共{facts['匹配皇嗣']}人，本页为"
-                + "、".join(row["姓名"] for row in entries) + "。册立须候陛下御批。" if entries
+                + "、".join(candidate(row) for row in entries) + "。册立须候陛下御批。" if entries
                 else "臣查过宗室继承名册，当前没有可另立为太子的人选。")
     if not entries:
         return "臣查过宗人府名册，当前暂无在世子女与孙辈在册。"
@@ -967,7 +1114,7 @@ class RuleLLM(LLMClient):
         palace = bool(context and context[3] and context[1]
                       and context[3] == ("chuxiu" if context[1].get("type") == 10 else "harem")
                       and _palace_facts(context[1], context[2]))
-        asking_name = palace and re.fullmatch(r"你(?:是谁|是何人|叫什么(?:名字)?)[？?。！!]*", q)
+        asking_name = context and context[3] and re.fullmatch(r"你(?:是谁|是何人|叫什么(?:名字)?)[？?。！!]*", q)
 
         # 1) 越界：按铁律回绝，不给方案、不解释
         if not asking_name and any(k in q or k in low for k in _OFFENSIVE):
@@ -975,6 +1122,14 @@ class RuleLLM(LLMClient):
 
         if palace:
             return say(_palace_answer(context[1], context[2], q, messages))
+        if context:
+            from .person_brief import personal_answer, office_brief
+            answer = personal_answer(q, context[1], context[2], context[3], me)
+            if answer:
+                return say(answer)
+            answer = office_brief(q, context[0], context[2])
+            if answer:
+                return say(answer)
         provider = (lambda: context[2]) if context else None
         if context and any(word in q for word in ("留居", "册入", "入后宫", "退选", "出宫")):
             import actions
@@ -996,21 +1151,29 @@ class RuleLLM(LLMClient):
             if not result.get("可拟办"):
                 return say(str(result["原因"]))
             return say(json.dumps({"reply": f"{me}拟请传选秀诏，呈十人名册，候陛下朱批。", "intents": [result["拟案"]]}, ensure_ascii=False))
-        if context and any(word in q for word in ("延请", "立储", "册立", "为太子")):
+        if context and any(word in q for word in ("延请", "立储", "册立", "为太子", "办", "宗人府议")):
             intent = _zongren_order(q, context[2])
             if intent is not None:
                 result = _tools.build_action_tool(context[0], state_provider=provider).handler(intent=intent)
                 if not result.get("可拟办"):
                     return say(str(result["原因"]))
                 proposed = result["拟案"]
-                business = (f"延请{proposed['teacher_name']}教导{proposed['target_name']}"
-                            if proposed["action"] == "zeshi" else f"立{proposed['target_name']}为太子")
+                if proposed["action"] in ("royal_rite", "zongren"):
+                    business = proposed["御批指引"]
+                elif proposed["action"] == "zeshi":
+                    business = f"延请{proposed['teacher_name']}教导{proposed['target_name']}"
+                else:
+                    business = f"立{proposed['target_name']}为太子"
                 return say(json.dumps({"reply": f"{me}拟请{business}，候陛下朱批。",
                                        "intents": [proposed]}, ensure_ascii=False))
         if context and context[0] == "shiguan":
             royal_answer = _zongren_answer(q, context[2], provider)
             if royal_answer:
                 return say(royal_answer)
+        if context:
+            brief = _military_brief(q, context[0], context[2])
+            if brief:
+                return say("".join(brief))
         # 2) 数字：本地工具取真值（降级也要报准）
         for keys, field in _FIELDS_HINT:
             if any(k in q for k in keys):
@@ -1027,12 +1190,14 @@ class RuleLLM(LLMClient):
         for name in sorted(names, key=len, reverse=True):
             if name and name in q:
                 r = _tools.query_roster(name, state_provider=provider)
-                hit = (r.get("匹配") or [[]])[0]
-                if not hit:
+                matches = [row for row in r.get("匹配", []) if row[1] == name]
+                if len(matches) > 1:
+                    return say(f"名册中有同名的「{name}」，请陛下先核对本人。")
+                if not matches:
                     return say(f"{me}查过名册，并无「{name}」此人。")
-                _id, nm, office, zhong, yexin = (list(hit) + [None] * 5)[:5]
-                office = office or "散职"
-                return say(f"回{陛}，{nm}现领{office}。其忠实为{zhong}，"
+                _id, nm, office, zhong, yexin = matches[0]
+                duty = f"现领{office}" if office else "现无在册官职"
+                return say(f"回{陛}，{nm}{duty}。其忠实为{zhong}，"
                            f"野心{_cn(yexin)}，{me}不敢妄断其心，唯{陛}圣裁。")
 
         # 4) 空缺
@@ -1124,6 +1289,8 @@ class FallbackLLM(LLMClient):
         if not self.degraded:
             try:
                 return fn(self.primary)
+            except GenerationCancelled:
+                raise
             except QuotaExceeded as e:
                 self._degrade(f"quota:{e}")
             except LLMError as e:
@@ -1138,9 +1305,21 @@ class FallbackLLM(LLMClient):
                                           tools, tool_choice))
 
     def stream(self, messages, temperature=0.7, max_tokens=None, tools=None,
-               tool_choice=None, on_delta=None) -> ChatResult:
-        return self._run(lambda c: c.stream(messages, temperature, max_tokens,
-                                            tools, tool_choice, on_delta))
+               tool_choice=None, on_delta=None, on_reset=None) -> ChatResult:
+        streamed = False
+
+        def emit(text):
+            nonlocal streamed
+            streamed = True
+            on_delta(text)
+
+        def stream_from(client):
+            if streamed and on_reset is not None:
+                on_reset()
+            return client.stream(messages, temperature, max_tokens, tools, tool_choice,
+                                 emit if on_delta is not None else None)
+
+        return self._run(stream_from)
 
     def status(self) -> dict:
         return {"mode": self.mode, "degraded": self.degraded,

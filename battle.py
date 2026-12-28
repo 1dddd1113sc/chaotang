@@ -194,7 +194,19 @@ def _living(units, is_my):
             and u.get("type") == UNIT_JUNTUAN]
 
 
-def simulate(attacker_units, defender_units, nandu=3, seed=0, log=None):
+def formation_target_order(attacker, units):
+    """J04 多阵战例规则，供策划验算。正式出征仍合并主阵，simulate 保持原有选敌方式。
+
+    row 0 为前排，1 为后排，lane 从左向右编号。每次行动前按存活状态重新取序。
+    """
+    lane = attacker.get("lane", 0)
+    foes = _living(units, not attacker["isMy"])
+    ordered = sorted(foes, key=lambda u: (u.get("row", 0), abs(u.get("lane", 0) - lane),
+                                          u.get("lane", 0), u["id"]))
+    return [u["id"] for u in ordered]
+
+
+def simulate(attacker_units, defender_units, nandu=3, seed=0, log=None, *, round_limit=None):
     """打一遍完整战斗。
 
     `attacker_units` / `defender_units` 是同等形状的 dict 列表（同上）。
@@ -215,7 +227,7 @@ def simulate(attacker_units, defender_units, nandu=3, seed=0, log=None):
 
     a = 0
     while True:
-        if a > FIGHT_HUIHE_MAX:          # ← 原版就是 `>`,所以实打 7 回合
+        if a >= (FIGHT_HUIHE_MAX + 1 if round_limit is None else round_limit):          # ← 原版就是 `>`,所以实打 7 回合
             break
         # 每回合按速度降序行动（§3.4 sortJunTuan）
         order = sorted(units, key=lambda u: -u.get("sudu", 0))

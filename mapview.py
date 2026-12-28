@@ -51,7 +51,7 @@ def _armies(deep):
             d = (item or {}).get("data") if isinstance(item, dict) else None
             if not isinstance(d, dict):
                 continue
-            if _num(d.get("guishu")) != 1:
+            if _num(d.get("guishu", grp.get("countryId", 1))) != 1:
                 continue
             out.append(d)
     return out
@@ -139,7 +139,7 @@ def cities(deep, limit=None):
             "壮丁": _num(c.get("zhuangding")),
             "兵力": _num(c.get("jundui")),
             "兵力上限": _num(c.get("maxjundui")),
-            "民心": _num(c.get("_minxin")),
+            "民心": _num(c.get("_minxin", c.get("minxin"))),
             "治安": _num(c.get("zhian")),
             "练兵": _num(c.get("_xunlian")),
             "城防": _num(c.get("fangyu")),
@@ -178,7 +178,12 @@ def map_state(deep):
                      "场景布局见 /api/state/map 的 layout 字段（mapgen.py）"),
         },
         "回合": _num(uim.get("huihe")),
+        "inspection": deep.get("inspection"),
+        "inspectionResult": deep.get("inspectionResult"),
+        "inspectionReport": deep.get("inspectionReport"),
         "军团": arms,
+        "上次战报": deep.get("campaignReport"),
+        "连续战报": deep.get("campaignHistory") or [],
         "可战军团": len([a for a in arms if a["可战"]]),
         "出征上限回合": MAX_FIGHT_ROUNDS,
         "士气下限": SHIQI_MIN,

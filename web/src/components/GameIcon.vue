@@ -2,6 +2,9 @@
 <script setup>
 defineProps({ name: String })
 const paths = {
+ up:'m5 15 7-7 7 7',
+ down:'m5 9 7 7 7-7',
+ places:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
  palace:'M3 10 12 3l9 7M2 11h20M5 11v9m14-9v9M3 21h18M9 21v-7h6v7',
  court:'M3 7h18M5 7V4h14v3M6 10v9m6-9v9m6-9v9M3 21h18',
  yangxin:'M3 5h18v14H3zM7 9h10M7 13h6M7 16h4',

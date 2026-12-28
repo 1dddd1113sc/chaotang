@@ -6,8 +6,8 @@
 
 特殊动作(2026-09-15 三案):
   chufa_case  御史弹劾案处置五选一(压下/收监调查/从轻发落/依法办理/严重处罚),
-              数值面按典章代价表直落档(皇威/忠诚/派系连坐),官职面(斩/狱/抄家)走御批指引
-  appoint/dismiss 任免拟办(路线甲): 校验+御批指引+落档 no-op,陛下照指引于游戏内亲手点任
+              数值面按典章代价表直落档(皇威/忠诚/派系连坐),收监转入天牢
+  appoint/dismiss 任免经御批直接更新朝臣官职
 
 朝廷之外三政(2026-09-22):
   adjust_salary  调俸禄(丞相): 官职九档(0=减半俸,4=常俸,8=加倍半俸)落 storageData 俸囊
@@ -15,10 +15,11 @@
                 月忠诚倾向由游戏按概率表自结,这里只落档;一职一月一调
   adjust_tax     调国税(丞相): 五档(免税5%~强征25%)直落 UserInfoManager.shuilv;一月一调
   faction_action 派系差事(司礼监): 打压/挑拨(对派,paixi_index)+离间/谋害(对人,target_role),
-                路线甲=校验+御批指引+落档 no-op,御批后照指引于游戏内遣随从;同差同人/同派一月一遣
+                御批准奏后遣随从，月结回报;同差同人/同派一月一遣
 """
 import json, os, time, math
 from copy import deepcopy
+import royal_story
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -54,7 +55,7 @@ def _quota_scope(state=None):
 
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.environ.get("YZG2_ROOT", REPO_ROOT)
-JOURNAL = os.environ.get("YZG2_JOURNAL") or os.path.join(ROOT, "world_journal.jsonl")
+JOURNAL = os.environ.get("YZG2_JOURNAL") or os.path.join(os.environ.get("YZG2_WRITE_ROOT") or ROOT, "world_journal.jsonl")
 
 # 智能体 -> 允许动作 (缺省只读)
 PERMISSIONS = {
@@ -64,13 +65,13 @@ PERMISSIONS = {
                    "waijiao", "lianyin", "lianmeng", "chenshu", "maoyi", "suoyao",
                    "kejuxuanju", "zongren"],
     # 兵部尚书：忠诚 + 出征/攻城（原版军务归兵部）
-    "bingbu": ["adjust_loyalty", "chuzheng", "gongcheng"],
+    "bingbu": ["adjust_loyalty", "chuzheng", "gongcheng", "reinforce"],
     # 御史: 弹劾案处置 + 衙门查案/派遣出差 + 天牢人犯（刑部/御史台合办）
     "yushi": ["chufa_case", "chajan", "paiqian_yushi",
               "fanren_shifang", "fanren_chusi", "fanren_zhemo"],
     # 太监(内廷): 天牢由内官监押
     "taijian": ["adjust_loyalty", "faction_action",
-                "adjust_rank", "caipan_buy", "yiguan_intel", "linxing", "select_consort", "kejuxuanju",
+                "adjust_rank", "caipan_buy", "caipan_sell", "yiguan_intel", "linxing", "select_consort", "kejuxuanju",
                 "lihou", "feihou", "hg_quanli", "anquan_check", "chuzhen", "zhaomu_taiyi", "lianyao",
                 "shangchao", "tuichao", "yizheng", "fanren_shouya", "fanren_shifang",
                 "fanren_chusi", "fanren_zhemo",
@@ -78,8 +79,8 @@ PERMISSIONS = {
                 "palace_study",
                 # 休憩（养心殿殿内休息/睡一天、圆明园游园）——原版由太监经办随侍
                 "xiuxi", "shuiyitian", "youyuan"],
-    # 史官(起居注): 宗人府皇嗣教养/择师/立储记录
-    "shiguan": ["zongren", "zeshi", "lichu"],
+    # 史官(起居注): 宗人府议事指引，具名择师、立储及礼单拟办，均须御批
+    "shiguan": ["zongren", "zeshi", "lichu", "royal_rite"],
 }
 
 def role_present(role):
@@ -95,17 +96,27 @@ def actor_role(agent, state):
     ref = str(agent).strip()
     roles = ((state or {}).get("roleManagr") or {}).get("dataMap") or []
     rows = [r for r in roles if role_present(r)]
+    # 随从府也在召对名册中。仅用于消歧，不把随从当作可以行使官职的拟办人。
+    user = (state or {}).get('UserInfoManager') or (state or {}).get('InfoManager') or {}
+    guests = user.get('suicong') if isinstance(user, dict) else None
+    if isinstance(guests, dict):
+        guests = list(guests.values())
+    guests = [r for r in guests if role_present(r)] if isinstance(guests, list) else []
     if ref.startswith("name:"):
         name = ref[5:].strip()
-        return next((r for r in rows if str(r.get("name")) == name), None)
+        matches = [r for r in rows if name and str(r.get("name", "")).strip() == name]
+        if len(matches) != 1 or any(str(r.get('name', '')).strip() == name for r in guests):
+            return None
+        ref = str(matches[0].get("id"))
     value = ref[5:] if ref.startswith("role:") else ref
     if not value.lstrip("-").isdigit():
         return None
     rid = int(value)
-    return next((r for r in rows
-                 if not isinstance(r.get("id"), bool)
-                 and str(r.get("id", "")).lstrip("-").isdigit()
-                 and int(r["id"]) == rid), None)
+    if any(str(r.get('id', '')).strip() == str(rid) for r in guests):
+        return None
+    matches = [r for r in rows if not isinstance(r.get("id"), bool)
+               and str(r.get("id", "")).lstrip("-").isdigit() and int(r["id"]) == rid]
+    return matches[0] if len(matches) == 1 else None
 
 
 def canonical_agent(agent, state=None):
@@ -165,10 +176,7 @@ def proposal_current(intent, state, slot):
 # 路线乙动作: 校验器只出「御批指引」(落档靠原版事件/游戏内亲手办),不带 index。
 # 这组动作在 APPLIERS 里均映射到 NOOP；有真实应用器的动作不能留在这里，否则
 # contract/agent 的 writes_state 会把已经落档的动作误报为不写档。
-_GUIDE_ONLY_ACTIONS = frozenset({
-    "chuzheng",
-    "zongren", "chajan", "paiqian_yushi", "lianyao",
-})
+_GUIDE_ONLY_ACTIONS = frozenset({"zongren"})
 
 # 动作 -> 目标字段 + 幅度上限 + 说明 (adjust_* 通用路)
 ACTIONS = {
@@ -178,7 +186,6 @@ ACTIONS = {
 }
 
 # 关键动作: 必须玩家准奏 (当前阶段一律拒自动执行, 预留协议白名单)
-# 2026-09-15: appoint/dismiss 转正为路线甲拟办(校验+指引+no-op),不再一律拒
 REQUIRE_APPROVAL = {"exec", "declare_war", "adjust_field_other"}
 
 # 弹劾案处置五选一(docs/gameplay/01-朝政百官.md §4 showChaotangCaseDialogue)
@@ -186,11 +193,15 @@ CHUFU_VERDICTS = ("压下", "收监调查", "从轻发落", "依法办理", "严
 _NEED_LEVEL = ("从轻发落", "严重处罚")      # 这两路按罪名等级 1-5 取代价
 CHUFU_PUNISH = ("斩", "下狱", "抄家", "流放", "罚俸")   # 官职面刑罚,走御批指引不落档
 
+SECURITY_CHECK_TURNS = 6
+SECURITY_CHECK_RULE = (f"朱批后安检持续 {SECURITY_CHECK_TURNS} 回合，每次月结减 1 回合，"
+                       "结束后可再次下令。")
+
 # 特殊动作菜单描述(chat.py pi 备用路径的动作清单用;非 ACTIONS 表的 adjust 通用路)
 SPECIAL_DESC = {
     "chufa_case": "奏请处置弹劾案(verdict=五选一,从轻/严重处罚另带 level 1-5,刑=斩/下狱/抄家/流放/罚俸 可选;固定代价)",
-    "appoint": "荐任(office=官职id,须官册内空缺职;御批后照指引于游戏内点任)",
-    "dismiss": "奏罢(须在职朝臣;御批后照指引于游戏内点免)",
+    "appoint": "荐任(office=官职id,须官册内空缺职;御批后到任)",
+    "dismiss": "奏罢(须在职朝臣;御批后赋闲)",
     "adjust_salary": "调俸禄(level=俸禄九档0-8,4=常俸;对在职朝臣,一职一月一调)",
     "adjust_tax": "调国税(level=五档0-4,0=免税5%~4=强征25%;全国唯一税率,一月一调)",
     "faction_action": "派系差事(op=打压/挑拨/离间/谋害;打压/挑拨带paixi_index(0南山1东海2西湖),"
@@ -200,6 +211,7 @@ SPECIAL_DESC = {
                    "晋封须宠爱达标并扣册封费(昭仪20万/昭容30万/贵嫔40万),降位免费;"
                    "立后(12)不走此路,一妃一月一晋降)",
     "caipan_buy": "西市采买(goods_id=货品id, count=件数;按杂买务货品表计价,校验现银与货仓容量,御批后扣库入货)",
+    "caipan_sell": "东市出售(goods_id=货品id,count=件数;按本回合回购行情和平均进价报价,御批后扣库存并入库)",
     "yiguan_intel": "驿馆迎接外域来客(sex=0士子/1女学者;每12个游戏回合接纳一名随从,御批后生成真实人物入随从府,不扣银)",
     "linxing": "临幸(target_role=妃嫔id;快乐+8~13,宠爱+5,体力+20,健康-0..2;一妃一月一幸)",
     # ── 后宫 ──
@@ -207,11 +219,14 @@ SPECIAL_DESC = {
     "feihou": "废后(target_role=皇后id;落 weifen 降为11贵嫔)",
     "hg_quanli": "皇后册宝(op=collect收回/restore奉还,target_role=现任皇后;收回后方可改立新后)",
     # ── 太医院 ──
-    "chuzhen": "出诊(target_role=病人id,taiyi=御医id;治愈率=医术×病级;24回合过期)",
+    "chuzhen": "出诊(target_role=病人id,taiyi=御医id，医术与病级查表预估，月结判定)",
     "zhaomu_taiyi": "征召御医(上限10人;御批后生成一名真实太医入册)",
-    "lianyao": "炼丹(品级 lv;中毒 lv999 无解)",
+    "lianyao": "炼制并服用调养丹(level=1..5，每月一炉，耗银和一时辰)",
     # ── 宗人府/皇嗣 ──
     "zongren": "宗人府议事(op=择师/课程/立储/继位;御批后给办理指引)",
+    "royal_rite": ("宗人府礼仪(仅史官具名拟办，target_role=皇嗣id，target_name=全名，"
+                   "op、choice取当前礼单事项及选项键。手动入学须teacher，婚配须wedding=court/personal，"
+                   "封王须title。御批时重验人选与礼单，不耗时段)"),
     "zeshi": "择师(target_role=皇子/皇孙/养子id, teacher=赋闲朝臣id;满七岁，御批后授业落档)",
     "lichu": "立储(target_role=继承名册人选id;御批后立太子并关闭摄政)",
     # ── 西殿学习类宫殿（C 项）──
@@ -219,8 +234,8 @@ SPECIAL_DESC = {
                     "八际遇随机 num→属性+[2,4,6,8]，体力−(基数−num)，基数 8/10/8；"
                     "占去本回合行事之时 setTime) ",
     # ── 衙门/御史台 ──
-    "chajan": "查案(御批指引;随从能力≥80定罪;不自动落案卷)",
-    "paiqian_yushi": "派遣御史出差(御批指引;op=赈灾/监工;3回合回报)",
+    "chajan": "查案(target_role=在押人犯或暗查对象，investigator=随从或御史编号，能力≥80定罪，暗查定罪后收监，耗一时辰)",
+    "paiqian_yushi": "派遣御史出差(op=赈灾/监工，city_id=本国城池，3回合回报)",
     # ── 衙门/天牢（原版 cd_yamen__crime + cd_tianlao__tianlao）──
     "fanren_shifang": "释放人犯(target_role=犯人id;state 回 NORMAL、清 zuolao_data；"
                       "身份还原为朝臣，原官位须另行任命)",
@@ -238,11 +253,12 @@ SPECIAL_DESC = {
     "maoyi": "通商贸易(country=国id;记本月外交与12回合商队)",
     "suoyao": "索要进贡(country=国id;记本月索贡、敌意+10~15)",
     # ── 朝堂 ──
-    "kejuxuanju": "科举/选秀(op=kejv/xuanxiu;选秀御批后生成十名真实候选，可往储秀阁问话裁定)",
+    "kejuxuanju": "科举/选秀(op=kejv/xuanxiu，科举每月录取三名进士入吏部，选秀后往储秀阁问话裁定)",
     "select_consort": "选秀裁定(target_role=储秀阁候选id,op=admit册入后宫/retain留居储秀阁/dismiss退选出宫;御批后耗一时段)",
     # ── 紫宸殿 ──
-    "anquan_check": "紫禁城安检(safeCheck;>0 期间百官惶恐、叛变触发率上升)",
-    "chuzheng": "出征(army_id=军团, city_id=目标城;六闸:主将/将领≥2/战阵兵额/兵力/士气>5;最多6回合)",
+    "anquan_check": "紫禁城安检。" + SECURITY_CHECK_RULE,
+    "reinforce": "补兵(army_id=军团，city_id=本国驻军城，按缺额调入，不超过现有驻兵，耗一时辰)",
+    "chuzheng": "出征(army_id=军团, city_id=目标城;主将/将领≥2/战阵兵额/兵力/士气>5，最多6轮，只消耗兵力，夺城须攻城)",
     "gongcheng": "攻城(army_id, city_id;同出征六闸;原版纯公式判定)",
     # ── 上朝仪式 ──
     "shangchao": "临朝(上朝仪式:体力-15/健康-10/快乐-10;本回合闸:禁再临朝/休息/游园)",
@@ -293,7 +309,6 @@ CAIMAI_GOODS = _load_table("cd_caiMaiShiChang__goods.json")   # id -> {name, cos
 CAIMAI_WAREHOUSES = _load_table("cd_caiMaiShiChang__huocang.json")
 FACTION_NAMES = ("南山", "东海", "西湖")
 FACTION_OPS = ("打压", "挑拨", "离间", "谋害")
-_SALARY_DEFAULT_TIER = 4   # 俸囊无条目/无"3"键时的缺省档(与游戏缺省口径一致:常俸)
 
 def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
@@ -400,7 +415,26 @@ def _spend(uim, amount):
     cur = uim.get("money")
     if not isinstance(cur, (int, float)):
         return
+    import economy
     uim["money"] = max(MONEY_MIN, int(cur) - int(amount))
+    economy.record_spend(uim, cur, uim["money"])
+
+
+def _credit(uim, amount):
+    """入库收益，维持存档 money 的有符号 32 位范围。"""
+    if not isinstance(uim, dict) or not isinstance(amount, (int, float)):
+        return
+    cur = uim.get("money")
+    if not isinstance(cur, (int, float)):
+        return
+    new = min(2147483647, int(cur) + int(amount))
+    uim["money"] = new
+    # Carry the credit into the shared treasury ledger so balance changes
+    # remain auditable alongside the existing spend entries.
+    import economy
+    ledger = economy.ensure_ledger(uim, cur)
+    old_received = ledger.get("received")
+    ledger["received"] = (old_received if isinstance(old_received, (int, float)) else 0) + (new - cur)
 
 
 def _game_clock(state=None):
@@ -702,6 +736,18 @@ def _validate_chufa(intent, state):
         return False, f"目标不存在: 名册中查无此人(id={target});请先核对名籍再具本"
     if role.get("type") != 1 or not role.get("guanzhi"):
         return False, "弹劾对象须是在职朝臣(此人不在朝为官)"
+    if not role_present(role):
+        return False, "该员已离场"
+    intent.update(target_role=target, target_name=role["name"])
+    custody = None
+    if verdict == "收监调查" or (verdict == "严重处罚" and pun == "下狱"):
+        crime = next((c for c in _crime_table() if c.get("zuiming") == "坐赃"), None)
+        if not crime:
+            return False, "坐赃罪名缺失"
+        intent["crime_id"] = crime["id"]
+        ok, custody = _validate_fanren_shouya(intent, state)
+        if not ok:
+            return False, custody
     if _chufa_done_this_month(target, state=state):
         return False, "此案本月已具奏(一案一奏):候陛下圣裁后,下月可再具本"
     # 主谋派系=告发者(御史中丞)所隶派系;paixi 须是 0/1/2 三家之一,其余值(无派系/异常)不连坐
@@ -729,7 +775,7 @@ def _validate_chufa(intent, state):
         hw, gc, cc = -200, -10, 10
         guide = "弹章压下,御史所奏不入档"
     elif verdict == "收监调查":
-        guide = "游戏内收监调查: 遣随从查案(随从能力≥80 定罪/≥60 无果/<60 失败),或坐实、或另有隐情"
+        guide = "以坐赃嫌疑免职收监，移交衙门查案。定罪前可开释"
     elif verdict == "从轻发落":
         if level == 5:
             hw = random.randint(0, 19)      # 宽赦大罪,圣威反涨（区间随机，不动派系）
@@ -760,10 +806,56 @@ def _validate_chufa(intent, state):
     # 落账即带指引与代价(御笔浮层据此呈「御批后照此办理」与代价清单;同 delta/target_role 归一先例)
     intent["御批指引"] = guide
     intent["代价"] = {k: v for k, v in cost.items() if v}
-    return True, {"index": idx, "verdict": verdict, "level": level, "cost": cost,
+    return True, {"index": idx, "verdict": verdict, "level": level, "cost": cost, "custody": custody,
                   "faction_ids": [r["id"] for r in faction], "faction_name":
                       ("南山", "东海", "西湖")[pfid] if isinstance(pfid, int) and 0 <= pfid <= 2 else None,
                   "御批指引": guide}
+
+def office_block(state, role):
+    """任免、收监共用。防止失去唯一可签发任命的席位，或切断师承。"""
+    import agents
+    if not role_present(role) or role.get("state") not in (None, 0):
+        return "此人不在可任事状态"
+    if role.get("type") != 1:
+        return "只能任免朝臣"
+    if role.get("guanzhi") == agents.office_of("chancellor"):
+        return "丞相掌任免，为免吏部停摆，须保留其职"
+    if any(_num(c.get("taifuId")) == role.get("id") for c in zongren_children(state)):
+        return "此人仍在授业，请先赴宗人府另择师傅"
+    return ""
+
+
+def _bind_order(intent, **facts):
+    if "_order" in intent and intent["_order"] != facts:
+        return False
+    intent["_order"] = facts
+    return True
+
+
+def _apply_office(intent, state, info):
+    role = state["roleManagr"]["dataMap"][info["index"]]
+    previous = _office_name(role.get("guanzhi")) if role.get("guanzhi") else "赋闲"
+    role.update(guanzhi=info.get("office", 0), city=-1, zhiwu=info.get("office_name", ""),
+                _guanzhi_huihe=(state.get("UserInfoManager") or {}).get("huihe", 0))
+    intent["结算"] = {"姓名": role["name"], "原职": previous, "现职": role["zhiwu"] or "赋闲"}
+    return info
+
+
+def _bind_official(intent, role):
+    """复核任免时的人选及原任，避免同一编号被他人接替后误批。"""
+    original = intent.get("_order") or {}
+    if not isinstance(original, dict):
+        return "所奏官员名籍不完整，请重新拟办"
+    name = role.get("name")
+    if intent.get("target_name", name) != name or original.get("name", name) != name:
+        return "所奏官员姓名已变，请核对名册后重新拟办"
+    if original.get("office", role.get("guanzhi")) != role.get("guanzhi"):
+        return f"{name}的原职已变，请核对现职后重新拟办"
+    if not _bind_order(intent, name=name, office=role.get("guanzhi"), icon=role.get("icon"),
+                       shenfen=role.get("shenfen"), tenure=role.get("_guanzhi_huihe")):
+        return f"{name}的名籍或任期已变，请核对名册后重新拟办"
+    return ""
+
 
 def _validate_appoint(intent, state):
     office = _num(intent.get("office"))
@@ -783,6 +875,11 @@ def _validate_appoint(intent, state):
         return False, f"目标不存在: 名册中查无此人(id={target});请先核对名籍再具本"
     if role.get("type") != 1:
         return False, "只能荐任朝臣(此人不是朝臣身份)"
+    if reason := office_block(state, role):
+        return False, reason
+    if reason := _bind_official(intent, role):
+        return False, reason
+    intent.update(target_role=target, target_name=role["name"])
     holder = agents.holder_of(state, office, 1)
     if holder is not None:
         return False, f"该职已有现任({holder.get('name')}):须先罢其职才能荐任;可在游戏内先免后任"
@@ -799,6 +896,11 @@ def _validate_dismiss(intent, state):
     idx, role = _find_role(state, target)
     if role is None:
         return False, f"目标不存在: 名册中查无此人(id={target});请先核对名籍再具本"
+    if reason := office_block(state, role):
+        return False, reason
+    if reason := _bind_official(intent, role):
+        return False, reason
+    intent.update(target_role=target, target_name=role["name"])
     if not role.get("guanzhi"):
         return False, f"{role.get('name')}已是赋闲之身,无可再罢"
     guide = f"游戏内官员管理: 罢免 {role.get('name')}({_office_name(role.get('guanzhi'))})"
@@ -816,12 +918,18 @@ def _tier_name(pct):
     return ("加" if pct > 0 else "减") + cn + "成俸"
 
 def _salary_tier_of(state, office):
-    """官职现行俸档: 俸囊条目键"3",无条目/无"3"键一律缺省 4(常俸)——与游戏口径一致"""
-    for e in (((state.get("storageData") or {}).get("saveData") or {}).get("14") or {}).values():
-        if isinstance(e, dict) and e.get("1") == office:
-            t = e.get("3")
-            return t if isinstance(t, int) and not isinstance(t, bool) else _SALARY_DEFAULT_TIER
-    return _SALARY_DEFAULT_TIER
+    import economy
+    return economy.salary_tier(state, office)
+
+
+def salary_options(state):
+    """名册只查一次当月账簿。批准时仍按官职独立复核月额。"""
+    import economy
+    plans = economy.salary_plans(state)
+    used = {it.get("office") for _, it in _monthly_rows(state) if it.get("action") == "adjust_salary"}
+    for office, plan in plans.items():
+        plan["used"] = office in used
+    return plans
 
 def _validate_salary(intent, state):
     level = _num(intent.get("level"))
@@ -833,9 +941,11 @@ def _validate_salary(intent, state):
     idx, role = _find_role(state, target)
     if role is None:
         return False, f"目标不存在: 名册中查无此人(id={target});请先核对名籍再具本"
-    if role.get("type") != 1 or not role.get("guanzhi"):
+    if not role_present(role) or role.get("type") != 1 or not role.get("guanzhi"):
         return False, "调俸对象须是在职朝臣(此人不在朝为官)"
     office = role.get("guanzhi")
+    if reason := _bind_official(intent, role):
+        return False, reason
     if _salary_done_this_month(office, state=state):
         return False, "此职本月已调俸(一职一月一调);候陛下圣裁后,下月可再具本"
     cur = _salary_tier_of(state, office)
@@ -845,15 +955,20 @@ def _validate_salary(intent, state):
     cur_pct = (SALARY_TIERS.get(cur) or {}).get("percent")
     if new_pct is None or cur_pct is None:
         return False, "俸禄档位底表缺此档,无从核价;请核对档位再具本"
-    base = (_OFFICER_TABLE.get(office) or {}).get("gongzi") or 0
-    holders = [r for r in _in_office_chaochen(state) if r.get("guanzhi") == office]
-    cost = int(round(base * (new_pct - cur_pct) / 100.0)) * max(len(holders), 1)
+    import economy
+    plan = economy.salary_plans(state)[office]
+    cost = plan["amounts"][level] - plan["amounts"][cur]
+    quoted = intent.get("代价")
+    if isinstance(quoted, dict) and quoted.get("月俸增减两", cost) != cost:
+        return False, "此职月俸差额已变，请重新核价拟办"
     oname = _office_name(office)
     intent["office"] = office
     intent["office_name"] = oname
     intent["new_tier"] = level
     intent["档名"] = _tier_name(new_pct)
     intent["代价"] = {"月俸增减两": cost}
+    intent["御批指引"] = (f"{oname} {cur}档改为{level}档，共{plan['holders']}人，月支出{cost:+,}两。"
+                       f"{plan['next_year']}年{plan['next_month'] + 1}月可再调。")
     return True, {"index": idx, "office": office, "office_name": oname,
                   "cur_tier": cur, "new_tier": level, "代价": intent["代价"]}
 
@@ -864,18 +979,71 @@ def _validate_tax(intent, state):
     if _tax_done_this_month(state=state):
         return False, "国税一月一调,本月已具奏;候陛下圣裁后,下月可再具本"
     uim = state.get("UserInfoManager") or {}
-    cur = uim.get("shuilv")
-    cur = 2 if isinstance(cur, bool) or not isinstance(cur, int) else cur
+    import economy
+    cur = economy.tax_level(uim)
     if level == cur:
         return False, f"国税已是此档({(TAX_TIERS.get(cur) or {}).get('name')}),无须再调"
     nt = TAX_TIERS.get(level) or {}
-    ct = TAX_TIERS.get(cur) or {}
     intent["税档"] = f"{nt.get('name', '?')}({nt.get('value', '?')}%)"
     intent["new_tier"] = level
-    intent["代价"] = {"税率%": (nt.get("value") or 0) - (ct.get("value") or 0)}
+    intent["代价"] = {"税率%": (nt.get("value") or 0) - economy.tax_pct(uim)}
     return True, {"new_tier": level, "cur_tier": cur, "代价": intent["代价"]}
 
 def _validate_faction(intent, state):
+    ok, info = _faction_target(intent, state)
+    if not ok:
+        return False, info
+    followers = [a for a in investigators(state) if a["job"] == "随从"]
+    missions = state.get("factionMissions") or []
+    requested = _num(intent.get("follower"))
+    actor = next((a for a in followers if a["id"] == requested), None) if type(requested) is int else None
+    if "follower" not in intent:
+        actor = followers[0] if followers else None
+    if not actor:
+        return False, "无空闲随从可承此差，请核对所选随从或待其回报"
+    intent["follower"] = actor["id"]
+    target = None
+    if "index" in info:
+        role = state["roleManagr"]["dataMap"][info["index"]]
+        if office_block(state, role) or role["id"] == actor["id"]:
+            return False, "须选择可任免的在世朝臣"
+        target = role["id"]
+        intent.update(target_name=role["name"], target_role=target)
+    pi = FACTION_NAMES.index(info["派系"])
+    if any(m["op"] == info["op"] and m["target"] == target and m["party"] == pi for m in missions):
+        return False, "该差事正在办理"
+    if not _bind_order(intent, actor=actor["id"], actor_name=actor["name"], party=pi, name=intent.get("target_name")):
+        return False, "随从或派系已变，请重新拟办"
+    intent["御批指引"] = f"遣{actor['name']}行{info['op']}，成功率 {actor['skill']}%，下月回报"
+    return True, dict(actor=actor["id"], name=actor["name"], skill=actor["skill"], party=pi,
+                      op=info["op"], target=target, target_name=intent.get("target_name"))
+
+
+def faction_members(state, mission):
+    return [r for r in (state.get('roleManagr') or {}).get('dataMap') or []
+            if role_present(r) and r.get('type') == 1 and type(r.get('id')) is int
+            and r.get('paixi') == mission['party']
+            and (mission['target'] is None or r['id'] == mission['target'])]
+
+
+def faction_snapshot(members, party):
+    rows = []
+    for role in members:
+        points = role.get('paixi_qingmidu')
+        rows.append(dict(id=role['id'], name=role['name'], ambition=role.get('yexin'),
+                         affinity=points[party] if isinstance(points, list) and len(points) > party else None,
+                         alive=role_present(role)))
+    return rows
+
+
+def _apply_faction(intent, state, info):
+    before = faction_snapshot(faction_members(state, info), info['party'])
+    state.setdefault("factionMissions", []).append(dict(info, before=before))
+    intent["结算"] = {"差事": intent["御批指引"]}
+    return info
+
+
+def _faction_target(intent, state):
     op = intent.get("op")
     if op not in FACTION_OPS:
         return False, f"派系差事四选一({'/'.join(FACTION_OPS)}),收到「{op}」不在其列"
@@ -985,6 +1153,7 @@ def _caimai_inventory(state):
     spec = CAIMAI_WAREHOUSES.get(level) or CAIMAI_WAREHOUSES[1]
     capacity = int(spec.get("rongliang") or 20)
     items = {}
+    rows_by_id = {}
     used = 0
     if isinstance(goods_rows, dict):
         for row in goods_rows.values():
@@ -994,9 +1163,47 @@ def _caimai_inventory(state):
             quantity = max(0, _city_int(row.get("2"), 0))
             if goods_id in CAIMAI_GOODS:
                 items[goods_id] = quantity
+                rows_by_id[goods_id] = row
                 used += quantity
     return {"level": level, "capacity": capacity, "used": used,
-            "items": items}
+            "items": items, "rows": rows_by_id}
+
+
+def caimai_market(state):
+    """Read-only East Market snapshot over the shared 76-type warehouse.
+
+    Rates vary deterministically by game turn so GET requests stay pure and an
+    approval quote can be recomputed. Buyback is capped at the saved average
+    acquisition cost, which prevents same-turn buy/sell currency farming.
+    """
+    inventory = _caimai_inventory(state)
+    uim = state.get("UserInfoManager") or {}
+    turn = max(0, _city_int(uim.get("huihe"), 0))
+    goods = []
+    for gid, spec in sorted(CAIMAI_GOODS.items()):
+        row = inventory["rows"].get(gid) or {}
+        stock = inventory["items"].get(gid, 0)
+        avg_cost = max(0, _city_int(row.get("7"), 0))
+        increases = spec.get("increase") or []
+        declines = spec.get("decline") or []
+        # Six of ten turn phases rise, three fall and one is flat, matching
+        # the original manager's 60/30/10 shape without mutating a GET.
+        phase = (turn + gid * 3) % 10
+        if phase < 6 and increases:
+            rate = increases[(turn * 7 + gid) % len(increases)]
+        elif phase < 9 and declines:
+            rate = -declines[(turn * 5 + gid) % len(declines)]
+        else:
+            rate = 0
+        market_price = math.ceil(_city_int(spec.get("cost"), 0) * (1 + float(rate)))
+        # Purchases currently settle at base cost. Never allow buyback above
+        # actual average cost, regardless of an upward quote.
+        price = min(market_price, avg_cost) if avg_cost > 0 else 0
+        goods.append({"id": gid, "name": spec.get("name") or str(gid),
+                      "cost": avg_cost, "price": price, "stock": stock})
+    return {"ok": True, "money": uim.get("money"), "warehouse": {
+        "level": inventory["level"], "capacity": inventory["capacity"],
+        "used": inventory["used"], "items": inventory["items"]}, "goods": goods}
 
 
 def _validate_caipan(intent, state):
@@ -1025,6 +1232,28 @@ def _validate_caipan(intent, state):
                   "count": count, "total": total, "仓库": warehouse,
                   "御批指引": guide}
 
+
+def _validate_caipan_sell(intent, state):
+    """East Market sale, quoted from the current immutable market snapshot."""
+    gid = _num(intent.get("goods_id"))
+    if isinstance(gid, bool) or not isinstance(gid, int) or gid not in CAIMAI_GOODS:
+        return False, "goods_id 须为有效货品编号(1-6)"
+    count = _num(intent.get("count"))
+    if isinstance(count, bool) or not isinstance(count, int) or not (1 <= count <= 99):
+        return False, "count 件数须为 1-99 的整数"
+    snapshot = caimai_market(state)
+    quote = next(g for g in snapshot["goods"] if g["id"] == gid)
+    if count > quote["stock"]:
+        return False, f"东市库存不足: {quote['name']}现存{quote['stock']}件,不能出售{count}件"
+    if quote["price"] <= 0:
+        return False, f"{quote['name']}暂无可核验的购入成本,不能结算回购"
+    total = quote["price"] * count
+    guide = f"东市出售{quote['name']}×{count},按本回合市价每件{quote['price']}两回购,入库{total}两"
+    intent["御批指引"] = guide
+    return True, {"goods_id": gid, "goods_name": quote["name"], "count": count,
+                  "unit_price": quote["price"], "total": total, "stock": quote["stock"],
+                  "御批指引": guide}
+
 def _validate_intel(intent, state):
     """驿馆每十二个游戏回合迎来一位外域学者，收入随从府。"""
     sex = _num(intent.get("sex", 0))
@@ -1038,7 +1267,7 @@ def _validate_intel(intent, state):
     label = "女学者" if sex == 1 else "士子"
     guide = f"驿馆接纳一位外域{label}，由御笔准奏后入随从府；不耗银两"
     intent["御批指引"] = guide
-    return True, {"sex": sex, "huihe": huihe, "next_at": status["next_at"] if status["last"] >= 0 else huihe + 12,
+    return True, {"sex": sex, "huihe": huihe, "next_at": huihe + 12,
                   "御批指引": guide}
 
 
@@ -1087,10 +1316,33 @@ TIME_COST = frozenset({
     "xiuxi", "shuiyitian", "youyuan",  # 养心殿休憩、圆明园游园
     "palace_study",                  # 藏书阁/习武场/琴音楼
     "linxing", "select_consort",     # 临幸、储秀裁定
-    "gongcheng",                     # 攻城
+    "chuzheng", "gongcheng", "reinforce",  # 军务
+    "chajan", "lianyao",              # 审案、开炉
     "chuzhen", "zhaomu_taiyi",       # 太医院
     "fanren_shifang", "fanren_chusi", "fanren_zhemo", "fanren_shouya",  # 天牢
 })
+
+
+def approval_clock(deep):
+    """供御批页展示。只在临时时钟上走一步，不触发月结、随机事件或配额登记。"""
+    import timesys
+    clock = timesys.time_state(deep)
+
+    def preview(mode):
+        temp = {"UserInfoManager": {"time": clock["时钟"]}}
+        result = timesys.advance(temp, mode)
+        return {"steps": result["推进"], "phase": result["时辰名"],
+                "cross_month": result["跨天"]}
+
+    # 与 _charge_time 共用耗时动作表。未知动作不默认承诺“即时办理”。
+    clock["timing"] = {
+        "immediate": {"steps": 0, "phase": clock["时辰"], "cross_month": False},
+        "step": preview(""), "day": preview("过一天"),
+        "actions": {name: ("day" if name == "shuiyitian" else "step")
+                    if name in TIME_COST else "immediate"
+                    for name in sorted(set(APPLIERS) | set(ACTIONS))},
+    }
+    return clock
 
 
 def _time_of_day(uim):
@@ -1161,8 +1413,9 @@ def _apply_rest(intent, state, info):
         j = uim.get("jiankang")
         if isinstance(j, (int, float)):
             uim["jiankang"] = _clamp(j + 20, 0, 100)
-        intent["结算"] = {"体力": "+20", "健康": "+20", "跨月": "过一天+4时辰，已入下月",
-                         "月结": "原版 restOneDay→setTime(过一天)→monthUpdate（宫费 money-11 等由 timesys.advance_month 收尾）"}
+        intent["结算"] = {"体力": f"{uim['tili'] - cur:+}" if isinstance(cur, (int, float)) else "未载",
+                         "健康": f"{uim['jiankang'] - j:+}" if isinstance(j, (int, float)) else "未载",
+                         "跨月": "过一天+4时辰，已入下月"}
         return info
     gain = {"xiuxi": 15, "youyuan": 10}.get(op, 10)
     cur = uim.get("tili")
@@ -1174,7 +1427,8 @@ def _apply_rest(intent, state, info):
     k = uim.get("kuaile")
     if isinstance(k, (int, float)):
         uim["kuaile"] = _clamp(k + joy, 0, 100)
-    intent["结算"] = {"体力": f"+{gain}", "快乐": f"+{joy}"}
+    intent["结算"] = {"体力": f"{uim['tili'] - cur:+}" if isinstance(cur, (int, float)) else "未载",
+                    "快乐": f"{uim['kuaile'] - k:+}" if isinstance(k, (int, float)) else "未载"}
     return info
 
 
@@ -1299,6 +1553,12 @@ def _apply_chufa(intent, state, info):
             delta += allc
         if delta:
             r["zhongcheng"] = _clamp(int(r["zhongcheng"]) + delta, 0, 100)
+    if info.get("custody"):
+        _apply_fanren_shouya(intent, state, info["custody"])
+        intent["结算"]["移交"] = "衙门待审"
+    else:
+        intent["结算"] = {}
+    intent["结算"].update({"处置": info["verdict"], **intent["代价"]})
     return info
 
 def _apply_salary(intent, state, info):
@@ -1312,8 +1572,8 @@ def _apply_salary(intent, state, info):
     if entry is None:
         uids = sd.setdefault("uidData", {})
         uid = int(uids.get("14") or 0) + 1
-        if str(uid) in bag:
-            uid = len(bag) + 1
+        while str(uid) in bag:
+            uid += 1
         bag[str(uid)] = {"1": office, "3": tier, "uid": uid}
         uids["14"] = uid
     else:
@@ -1505,6 +1765,7 @@ def _apply_lichu(intent, state, info):
     r["shenfen"] = 8
     uim = state.setdefault("UserInfoManager", {})
     uim["isFuZheng"] = 0
+    uim["liChu"] = 1
     teacher_id = _num(r.get("taifuId"))
     if type(teacher_id) is int and teacher_id >= 0:
         # createTaiZi → confirmTaiFu 会为现任老师重新授太子太傅职。
@@ -1517,7 +1778,7 @@ def _apply_lichu(intent, state, info):
                 and teacher["state"] in (0, 140)):
             teacher["guanzhi"] = 14
             teacher["_guanzhi_huihe"] = uim.get("huihe", 0)
-    mother = r.get("mother") or r.get("muqin")
+    mother = r.get('shengmu_id', r.get("mother") or r.get("muqin"))
     if mother is not None:
         for m in roles:
             if isinstance(m, dict) and m.get("id") == mother:
@@ -1565,6 +1826,32 @@ def _apply_caipan(intent, state, info):
                          "t": time.time(), "by": "杂买务"})
     intent["结算"] = {"采买": f"{info['goods_name']}×{info['count']}",
                      "实付": info["total"], "入库": row["2"]}
+    return info
+
+
+def _apply_caipan_sell(intent, state, info):
+    """扣减原版 76 型货品库存，再把回购款记入国库。"""
+    storage = state.get("storageData")
+    save_data = storage.get("saveData") if isinstance(storage, dict) else None
+    rows = save_data.get("76") if isinstance(save_data, dict) else None
+    if not isinstance(rows, dict):
+        raise ValueError("货仓存档结构缺失,无法出售")
+    row = next((value for value in rows.values()
+                if isinstance(value, dict) and _city_int(value.get("1"), -1) == info["goods_id"]), None)
+    if row is None or _city_int(row.get("2"), 0) < info["count"]:
+        raise ValueError("御批后货仓存量已变化,请重新查点东市货单")
+    uim = state.get("UserInfoManager")
+    if not isinstance(uim, dict) or not isinstance(uim.get("money"), (int, float)):
+        raise ValueError("国库银两数据缺失,无法结算回购")
+    row["2"] = _city_int(row.get("2"), 0) - info["count"]
+    _credit(uim, info["total"])
+    records = state.setdefault("xiShiData", {}).setdefault("records", [])
+    if isinstance(records, list):
+        records.append({"goods_id": info["goods_id"], "name": info["goods_name"],
+                        "count": info["count"], "income": info["total"],
+                        "t": time.time(), "by": "东市回购"})
+    intent["结算"] = {"出售": f"{info['goods_name']}×{info['count']}",
+                     "实收": info["total"], "库存": row["2"]}
     return info
 
 def _apply_intel(intent, state, info):
@@ -1616,7 +1903,7 @@ def _relation_pair(country, other_id):
             if pair not in (None, []):
                 return "invalid", None
         # 兼容旧版只写了一个槽位、且把目标关系放在 [0] 的存档。
-        if len(gx) == 1 and other_id != 0:
+        if other_id != 0 and (len(gx) == 1 or (other_id == 1 and len(gx) == 2 and gx[1] in (None, []))):
             pair = gx[0]
             if isinstance(pair, (list, tuple)) and len(pair) >= 2:
                 return "found", pair
@@ -1640,79 +1927,42 @@ def _relation_pair(country, other_id):
     return "invalid", None
 
 
-def _country_relation(state, country, own_id=1):
-    """返回本国对该国关系类型；0=普通/不知，1=联盟，2=臣属，None=资料异常。"""
-    relations = []
+def _relation_status(state, country, own_id=1):
+    """统一预览与校验。旧档只认归属明确的一侧，双边类型冲突不自动裁定。"""
     own = _find_country(state, own_id)
-    target_id = _city_int((country or {}).get("id"), -1)
-    if target_id < 0 or target_id == own_id or own is None:
+    cid = _finite_nonnegative_number((country or {}).get("id"))
+    if own is None or not isinstance(cid, int) or cid in (0, own_id):
         return None
-    for side, other_id in ((country, own_id), (own, target_id)):
+    pairs = []
+    for side, other_id in ((own, cid), (country, own_id)):
         status, pair = _relation_pair(side, other_id)
+        gx = side.get("_guanxi")
+        if side is own and isinstance(gx, list) and len(gx) == 1:
+            # 本国仅有 0 号槽且有多个外藩时，不能替它猜一个对象。
+            if sum(isinstance(row, dict) and row.get("id") not in (0, own_id)
+                   and bool(row.get("name")) for row in state.get("shiLiMap") or []) != 1:
+                continue
         if status == "invalid":
             return None
         if status == "found":
-            code = _city_int(pair[0], -1)
-            if code not in (0, 1, 2):
+            code = _finite_nonnegative_number(pair[0])
+            favor = _finite_nonnegative_number(pair[1])
+            if code not in (0, 1, 2) or favor is None:
                 return None
-            relations.append(code)
-    nonzero = {code for code in relations if code}
-    if len(nonzero) > 1:
+            pairs.append((code, favor))
+    active = [pair for pair in pairs if pair[0]]
+    if len({code for code, _ in active}) > 1:
         return None
-    return next(iter(nonzero), 0)
+    return active[0] if active else pairs[0] if pairs else (0, 0)
+
+
+def _country_relation(state, country, own_id=1):
+    pair = _relation_status(state, country, own_id)
+    return pair[0] if pair is not None else None
 
 
 def _diplomacy_relation_pair(state, country, own_id=1):
-    """读外交页展示用的双边关系 [类型, 好感]，优先采用本国台账。
-
-    新写入同时落本国与对方国两本台账；若旧档只保留一侧，仍可回显。旧重建版曾
-    把唯一关系固定放进 ``[0]``，仅在正规槽位均不存在时作为兼容兜底，避免把
-    非零的叛军槽误当成所有邦交国关系。
-    """
-    own = _find_country(state, own_id)
-    target_id = _city_int((country or {}).get("id"), -1)
-    if own is None or target_id < 0 or target_id == own_id:
-        return 0, 0
-
-    own_status, own_pair = _relation_pair(own, target_id)
-    target_status, target_pair = _relation_pair(country, own_id)
-    if "invalid" in (own_status, target_status):
-        return 0, 0
-
-    def _normalize(pair):
-        code = _city_int(pair[0], -1)
-        favor = _finite_nonnegative_number(pair[1])
-        if code not in (0, 1, 2) or favor is None:
-            return None
-        return code, favor
-
-    pairs = []
-    if own_status == "found":
-        pairs.append(own_pair)
-    if target_status == "found":
-        pairs.append(target_pair)
-    normalized = [_normalize(pair) for pair in pairs]
-    if any(value is None for value in normalized):
-        return 0, 0
-    if normalized:
-        nonzero = [value for value in normalized if value[0] != 0]
-        if len({code for code, _ in nonzero}) > 1:
-            return 0, 0
-        if nonzero:
-            return nonzero[0]
-        if any(favor for _, favor in normalized):
-            return normalized[0]
-
-    # 兼容旧版单槽/全零数组中写在 0 号槽的非空关系；字典仍只认国家编号键。
-    for row in (country, own):
-        gx = (row or {}).get("_guanxi")
-        if not isinstance(gx, list) or not gx:
-            continue
-        raw = gx[0]
-        value = _normalize(raw) if isinstance(raw, (list, tuple)) and len(raw) >= 2 else None
-        if value and (value[0] != 0 or value[1] != 0):
-            return value
-    return 0, 0
+    return _relation_status(state, country, own_id) or (0, 0)
 
 
 def _write_relation_slot(country, other_id, relation, favor):
@@ -1735,7 +1985,8 @@ def _write_relation_slot(country, other_id, relation, favor):
                 migrated.extend([[0, 0] for _ in range(slot + 1 - len(migrated))])
             migrated[slot] = [pair[0], pair[1]]
         gx = migrated
-    if not isinstance(gx, list) or (len(gx) == 1 and other_id > 0):
+    if (not isinstance(gx, list) or (len(gx) == 1 and other_id > 0)
+            or (other_id == 1 and len(gx) == 2 and gx[1] in (None, []))):
         gx = []
     if len(gx) <= other_id:
         gx.extend([[0, 0] for _ in range(other_id + 1 - len(gx))])
@@ -1754,6 +2005,13 @@ def _set_country_relation(state, country, relation, favor):
         raise ValueError("本国外交关系记录缺失")
     _write_relation_slot(own, target_id, relation, favor)
     return target_id
+
+
+def _end_country_relation(state, country):
+    """只撤现约。历史计数、商队和当月额度不随解约消失。"""
+    _set_country_relation(state, country, 0, 0)
+    for key in ("relation_huihe", "chenshu_duration", "init_c_chenshu_start"):
+        country.pop(key, None)
 
 def _validate_lihou(intent, state):
     """立后: 对象须已成年的在册妃嫔，宠爱达到原版 500 门槛且备齐册封礼。"""
@@ -1891,63 +2149,57 @@ def _validate_feihou(intent, state):
     return True, {"index": idx, "target_id": t, "target_name": r.get("name")}
 
 def _validate_chuzhen(intent, state):
-    """出诊（原版 TaiYiLouManager.showChuZhenUI → outCall）。
-
-    原版**查表**算治愈率，不是乘法：
-        yiShuLv = max(min(role.yishu, 6), 医道经验等级)
-        s = cd_roleEvent.fineGaiLv[yiShuLv][bingLv]   （%）
-    病级 4 永远到不了 100%（满级 60%）。详见 docs/orig_deep/17 §6。
-    """
-    t = _num(intent.get("target_role"))
-    if isinstance(t, bool) or not isinstance(t, int):
-        return False, "须指定病人（原版从病人表点选，不需要手填 id）"
-    roles = (state.get("roleManagr") or {}).get("dataMap") or []
-    idx = next((i for i, r in enumerate(roles) if isinstance(r, dict) and r.get("id") == t), None)
-    if idx is None:
-        return False, "查无病人"
-    r = roles[idx]
-    # 原版只列 getIllList()：必须是真生病的人。
-    # ⚠ shengbing 是 **int**（getValue(126)||0），病级另取 shengbingstate。
-    sb = r.get("shengbing")
-    if not (isinstance(sb, (int, float)) and not isinstance(sb, bool) and sb > 0):
-        return False, f"{r.get('name')} 并无疾患，不必遣医"
-    ti = _num(intent.get("taiyi"))
-    taiyi = next((x for x in roles if isinstance(x, dict) and x.get("id") == ti), None)
-    if taiyi is None:
-        return False, "须选派一名御医（原版从太医表点选）"
-    # 原版 isTaiYiChuZhen 会拦住已在出诊的太医
-    for rec in (state.get("chuZhenData") or []):
-        if isinstance(rec, dict) and rec.get("taiYi") == ti and (rec.get("huihe") or 0) > 0:
-            return False, f"御医 {taiyi.get('name')} 已在出诊，未可再派"
-    # 治愈率（查表）：医术等级取 max(yishu, exp 反查 level 表)；病级取 disease[id].lv。
-    lv = _yishu_lv(taiyi)
-    blv = _bing_lv(r) or 1
-    pct = _FINE_GAI_LV.get(lv, _FINE_GAI_LV[0])[max(0, min(3, blv - 1))]
-    intent["治愈率"] = f"{pct}%"
-    intent["御批指引"] = (f"遣御医 {taiyi.get('name')} 为 {r.get('name')} 出诊"
-                         f"（医术{lv}级·病{blv}级，治愈率 {pct}%，24回合过期）")
-    return True, {"index": idx, "name": r.get("name"), "cure": pct}
+    import medical
+    return medical.validate(intent, state)
 
 def _validate_zhaomu(intent, state):
     """征召御医：按真实太医角色数校验十人上限。"""
     # 原版没有 taiyi_count 这个全局键；在册人数只认 type=TAI_YI(5) 的角色。
     roles = (state.get("roleManagr") or {}).get("dataMap") or []
-    cur = sum(1 for r in roles if isinstance(r, dict) and r.get("type") == RT_TAIYI
-              and (r.get("shouming") or 1) > 0)
+    cur = sum(1 for r in roles if role_present(r) and r.get("type") == RT_TAIYI)
     if cur >= 10:
         return False, f"太医已满十人（现有 {cur}），无可再征"
     intent["御批指引"] = f"征民间良医入太医院(现有御医 {cur}/10，御批后增补一人)"
     return True, {"cur": cur, "next": cur + 1}
 
 
+def alchemy_options(state):
+    uim = state.get("UserInfoManager") or {}
+    locks = state.get("EventLockMap") or {}
+    used = (locks.get("dataCfg") or locks).get("everyDayEatMedicine")
+    health = _city_int(uim.get("jiankang"), 100)
+    money = _city_int(uim.get("money"))
+    rows = []
+    for level in range(1, 6):
+        fee = 1000 * level * level
+        gain = max(0, min(100 - health, level * 5))
+        reason = ("本月已服丹" if used else "中毒不可服丹" if uim.get("zhongdu") else
+                  "健康已满" if not gain else "国库不足" if money < fee else "")
+        rows.append(dict(level=level, fee=fee, gain=gain, reason=reason))
+    return rows
+
+
 def _validate_lianyao(intent, state):
-    lv = _num(intent.get("level")) or 1
-    # 原版没有「lv999 中毒无解」这条输入；真实机制是 UserInfoManager.zhongdu>0
-    # → 皇帝必死且无清毒手段（见 docs/orig_deep/17 §8）。这里只做品级合理性校验。
-    if isinstance(lv, bool) or not isinstance(lv, int) or lv < 1:
-        return False, "炼丹须带品级 level（正整数）"
-    intent["御批指引"] = f"青炉房开炉炼丹(lv{int(lv)})"
-    return True, {"level": int(lv)}
+    level = _num(intent.get("level"))
+    if type(level) is not int or not 1 <= level <= 5:
+        return False, "炼丹须指定一至五品"
+    recipe = alchemy_options(state)[level - 1]
+    if recipe["reason"]:
+        return False, recipe["reason"]
+    intent["御批指引"] = f"炼服调养丹，耗银 {recipe['fee']} 两，健康 +{recipe['gain']}，耗一时辰"
+    return True, recipe
+
+
+def _apply_lianyao(intent, state, info):
+    uim = state["UserInfoManager"]
+    _spend(uim, info["fee"])
+    uim["jiankang"] = _city_int(uim["jiankang"]) + info["gain"]
+    locks = state.setdefault("EventLockMap", {})
+    locks.get("dataCfg", locks)["everyDayEatMedicine"] = 1
+    intent["结算"] = {"调养丹": f"已服 {info['level']} 品", "耗银": info["fee"],
+                    "健康": f"+{info['gain']}（现 {uim['jiankang']}）"}
+    return info
+
 
 def _validate_zeshi(intent, state):
     target = _num(intent.get("target_role"))
@@ -1989,6 +2241,7 @@ def _apply_zeshi(intent, state, info):
     child, teacher = roles[info["index"]], roles[info["teacher_index"]]
     old_id = _num(child.get("taifuId"))
     _, old = _find_role(state, old_id)
+    enrolled = royal_story.enroll(state, child, teacher)
     child["taifuId"] = teacher["id"]
     child["_7sui"] = 1
     child["taifu_kaiguan"] = 1
@@ -2003,16 +2256,165 @@ def _apply_zeshi(intent, state, info):
                    xianGuangData={"cfgId": -1, "isTouch": 0})
     intent["结算"] = {"学生": child.get("name"), "老师": teacher.get("name"),
                        "师职": "太子太傅" if child.get("shenfen") == 8 else "学士"}
+    if enrolled:
+        intent["结算"].update(入学="拜师礼成，宠爱 +25")
     return info
 
+def duty_roster(state):
+    """朝臣在人物总册，驿馆来客另存于随从府。两册同号时优先使用随从府的随从状态。"""
+    roles = (state.get("roleManagr") or {}).get("dataMap") or []
+    user = state.get("UserInfoManager") or state.get("InfoManager") or {}
+    followers = user.get("suicong") or []
+    if isinstance(followers, dict):
+        followers = followers.values()
+    roster = {r["id"]: r for r in roles if isinstance(r, dict) and type(r.get("id")) is int
+              and r.get("type") in (1, 8)}
+    for row in followers:
+        if isinstance(row, dict) and row.get("type") == 8 and type(row.get("id")) is int:
+            roster[row["id"]] = row
+    return {rid: r for rid, r in roster.items() if role_present(r) and r.get("state") in (0, None, "0")}
+
+
+def duty_absences(state):
+    """派系差事下次月结回报，外派御史按派遣单到期回报。"""
+    away = {m["actor"]: {"op": m.get("op") or "派系差事", "left": 1}
+            for m in state.get("factionMissions") or []
+            if isinstance(m, dict) and type(m.get("actor")) is int}
+    inspection = state.get("inspection") or {}
+    if type(inspection.get("officer")) is int:
+        now = _city_int((state.get("UserInfoManager") or {}).get("huihe"))
+        due = _city_int(inspection.get("due"), -1)
+        away[inspection["officer"]] = {"op": inspection.get("op") or "出差",
+                                      "left": max(0, due - now) if due >= 0 else None}
+    return away
+
+
+def investigators(state):
+    """驿馆招来的随从及御史可办案。缺专用能力值的旧档按智政折算。"""
+    rows = []
+    away = duty_absences(state)
+    for r in duty_roster(state).values():
+        if r["id"] in away:
+            continue
+        if r.get("type") == 8:
+            job = "随从"
+        elif r.get("type") == 1 and r.get("guanzhi") in (28, 29):
+            job = "御史"
+        else:
+            continue
+        skill = _city_int(r.get("nengli"), _city_int(r.get("zhili")) + _city_int(r.get("zhengzhi")) // 2)
+        rows.append(dict(id=r["id"], name=r["name"], job=job, skill=_clamp(skill, 0, 100)))
+    return sorted(rows, key=lambda x: -x["skill"])
+
+
+def palace_inquiry(role):
+    if (role and role.get('type') == 2 and role.get('state') == 0 and role_present(role)
+            and isinstance(role.get('storyInquiry'), dict)):
+        return role['storyInquiry']
+
+
+def prison_full(state):
+    return len(_prisoners(state)) >= FANREN_MAX
+
+
+def open_palace_case(state, role, custody):
+    """同一条通敌线索只产生一份案卷。暗查未定罪前不占牢位。"""
+    if not role or role.get('type') != 2 or role.get('state') != 0 or not role_present(role):
+        raise ValueError('当事人已离宫。')
+    case = palace_inquiry(role)
+    if not case:
+        role['storyCaseCount'] = _city_int(role.get('storyCaseCount')) + 1
+        case = dict(type=53, crimeName='私信通敌', originType=2, opened=_city_int(state['UserInfoManager'].get('huihe')),
+                    serial=role['storyCaseCount'])
+    if custody:
+        if prison_full(state):
+            raise ValueError('天牢已满，请先腾出牢位。')
+        role.pop('storyInquiry', None)
+        role.update(type=ROLE_TYPE_FAN_REN, state=ROLE_STATE_ON_PRISON, zuolao_data=case,
+                    custodyCount=_city_int(role.get('custodyCount')) + 1, tianLaoCheck=0)
+        log_custody(state, role, '宫中收押')
+    else:
+        role['storyInquiry'] = case
+    return case
+
+
 def _validate_chajan(intent, state):
-    intent["御批指引"] = "御史台查案(随从能力≥80定罪)"
-    return True, {}
+    rid, aid = _num(intent.get("target_role")), _num(intent.get("investigator"))
+    if type(rid) is not int or type(aid) is not int:
+        return False, "请选择在押人犯及查案人"
+    idx, prisoner = _find_prisoner(state, rid)
+    inquiry = not prisoner
+    if inquiry:
+        idx, prisoner = _find_role(state, rid)
+        case = palace_inquiry(prisoner)
+        if not case:
+            return False, "此人已不在押或暗查已结束"
+    else:
+        case = prisoner.get("zuolao_data") or {}
+    if case.get("finding") == "定罪":
+        return False, "此案已经定罪"
+    turn = _city_int(state.get("UserInfoManager", {}).get("huihe"))
+    if case.get("reviewed") == turn:
+        return False, "本回合已查此案"
+    officer = next((a for a in investigators(state) if a["id"] == aid), None)
+    if not officer:
+        return False, "查案人不在册或正在出差"
+    if inquiry and officer['skill'] >= 80 and prison_full(state):
+        return False, '天牢已满，须先腾出牢位再定罪收监'
+    if inquiry:
+        valid = _bind_order(intent, name=prisoner['name'], inquiry=case['serial'], officer=officer['name'])
+    else:
+        valid = _bind_case(intent, prisoner, officer=officer["name"])
+    if not valid:
+        return False, "人犯、案卷或查案人已变，请重拟"
+    intent.update(target_role=rid, target_name=prisoner["name"], investigator=aid)
+    intent["御批指引"] = f"由{officer['name']}查案，能力 {officer['skill']}，耗一时辰"
+    if inquiry:
+        intent['御批指引'] += '，暗查定罪后收监'
+    return True, dict(index=idx, officer=officer, turn=turn, inquiry=inquiry)
+
+
+def _apply_chajan(intent, state, info):
+    prisoner = state["roleManagr"]["dataMap"][info["index"]]
+    officer = info["officer"]
+    skill = officer["skill"]
+    finding = "定罪" if skill >= 80 else "无果" if skill >= 60 else "失败"
+    if info['inquiry']:
+        case = open_palace_case(state, prisoner, finding == '定罪')
+    else:
+        case = prisoner.setdefault('zuolao_data', {})
+    case.update(reviewed=info['turn'], finding=finding, investigator=officer['name'])
+    if not info['inquiry'] or finding == '定罪':
+        log_custody(state, prisoner, f"经办 · {officer['name']}（名籍 {officer['id']}）", f"查案 · {finding}")
+    if finding == "定罪":
+        prisoner["tianLaoCheck"] = 1
+    intent["结算"] = {"查案": prisoner["name"], "经办": officer["name"], "结果": finding}
+    return info
+
 
 def _validate_paiqian(intent, state):
-    op = intent.get("op") or "赈灾"
-    intent["御批指引"] = f"遣御史出差{op},三回合回报"
-    return True, {"op": op}
+    import agents, war
+    op, cid = intent.get("op"), _num(intent.get("city_id"))
+    if op not in ("赈灾", "监工"):
+        return False, "差事须选赈灾或监工"
+    if state.get("inspection"):
+        return False, "御史尚在出差，须待回报"
+    city = war.find_city(state, cid) if type(cid) is int else None
+    if not city or city.get("guishu") != 1:
+        return False, "须选择本国城池"
+    officer = agents.holder_of(state, agents.office_of("yushi"), 1)
+    if not officer or not _bind_order(intent, officer=officer["id"], name=officer["name"], city=city["name"]):
+        return False, "御史或城池已变，请重新拟办"
+    turn = _city_int(state.get("UserInfoManager", {}).get("huihe"))
+    intent["御批指引"] = f"遣{officer['name']}赴{city['name']}{op}，第三次月结回报，不占时辰"
+    return True, dict(op=op, city_id=cid, city=city["name"], officer=officer["id"],
+                      name=officer["name"], office=officer["guanzhi"], due=turn + 3)
+
+
+def _apply_paiqian(intent, state, info):
+    state["inspection"] = dict(info)
+    intent["结算"] = {"差遣": f"{info['name']}赴{info['city']}{info['op']}", "回报回合": info["due"]}
+    return info
 
 
 # ══════════════════════════════════════════════════════════════
@@ -2088,15 +2490,58 @@ def _prisoners(state):
 
 def _find_prisoner(state, rid):
     """→ (index, role)；只认在押犯（已正法不可再处置）。"""
+    if type(rid) is not int:
+        return None, None
     roles = (state.get("roleManagr") or {}).get("dataMap") or []
     for i, r in enumerate(roles):
         if isinstance(r, dict) and r.get("id") == rid:
             if r.get("type") != ROLE_TYPE_FAN_REN:
                 return None, None
-            if r.get("state") == ROLE_STATE_ON_DIE_PRISON:
+            if r.get("state") not in (ROLE_STATE_NORMAL, ROLE_STATE_ON_PRISON):
                 return None, None
             return i, r
     return None, None
+
+
+def log_custody(state, prisoner, *events, closed=False):
+    """每次收押独立建卷。旧档只记录可查的事实，不倒推原职和收押时间。"""
+    z = prisoner.setdefault('zuolao_data', {})
+    archive = state.setdefault('prisonCases', [])
+    number = z.get('caseNo')
+    record = next((r for r in reversed(archive) if r['number'] == number
+                   and r['person'] == prisoner['id'] and not r['closed']), None)
+    if not record:
+        number = 1 + (archive[-1]['number'] if archive else 0)
+        z['caseNo'] = number
+        record = dict(number=number, person=prisoner['id'], name=prisoner.get('name'),
+                      crime=z.get('crimeName'), events=[], closed=False)
+        archive.append(record)
+    turn = _city_int((state.get('UserInfoManager') or {}).get('huihe'))
+    record['events'].extend(dict(turn=turn, text=event) for event in events if event)
+    record['closed'] = closed
+
+
+def _bind_case(intent, prisoner, **extra):
+    """同一人即使以同一罪名再入狱，也要重拟处置。旧案保留原有查案凭据。"""
+    case = prisoner.get("zuolao_data") or {}
+    if 'case_no' in intent and intent['case_no'] != case.get('caseNo'):
+        return False
+    if case.get('caseNo') is not None:
+        extra['case_no'] = case['caseNo']
+    if prisoner.get("custodyCount"):
+        extra["custody"] = prisoner["custodyCount"]
+    return _bind_order(intent, name=prisoner.get("name"), crime=case.get("type"),
+                       stay=case.get("stayTime"), **extra)
+
+
+def punished_this_month(state):
+    """天牢列表与御批共用同一份记录，兼容旧案和同月再次收监。"""
+    month = _game_clock(state)
+    used = {_num(it.get("target_role")) for _, it in _monthly_rows(state, month)
+            if it.get("action") == "fanren_zhemo"}
+    used.update(r.get("id") for r in _prisoners(state)
+                if (r.get("zuolao_data") or {}).get("punishedMonth") == month)
+    return used
 
 
 def _validate_fanren_shifang(intent, state):
@@ -2104,6 +2549,8 @@ def _validate_fanren_shifang(intent, state):
     idx, r = _find_prisoner(state, rid)
     if idx is None:
         return False, f"查无此犯（id={rid}）；只可释放天牢在押人犯（已正法者不可）"
+    if not _bind_case(intent, r):
+        return False, "人犯或案卷已变，请重新拟办"
     intent["御批指引"] = f"下旨免去 {r.get('name')} 之罪，即日开释"
     return True, {"index": idx}
 
@@ -2113,6 +2560,8 @@ def _validate_fanren_chusi(intent, state):
     idx, r = _find_prisoner(state, rid)
     if idx is None:
         return False, f"查无此犯（id={rid}）；只可正法天牢在押人犯"
+    if not _bind_case(intent, r):
+        return False, "人犯或案卷已变，请重新拟办"
     intent["御批指引"] = f"狱监将 {r.get('name')} 就地正法"
     return True, {"index": idx}
 
@@ -2122,10 +2571,10 @@ def _validate_fanren_zhemo(intent, state):
     idx, r = _find_prisoner(state, rid)
     if idx is None:
         return False, f"查无此犯（id={rid}）；只可折磨天牢在押人犯"
-    # 同人一月一次（原版天牢折磨不连按，取较宽但可复现的口径）
-    used = _monthly_used(intent.get("agent") or "taijian", rid, "fanren_zhemo", state=state)
-    if used >= 1:
+    if rid in punished_this_month(state):
         return False, f"{r.get('name')} 本月已被折磨过一次；下月再动刑"
+    if not _bind_case(intent, r):
+        return False, "人犯或案卷已变，请重新拟办"
     intent["御批指引"] = f"命狱监折磨 {r.get('name')}（十大酷刑）"
     return True, {"index": idx}
 
@@ -2133,21 +2582,29 @@ def _validate_fanren_zhemo(intent, state):
 def _validate_fanren_shouya(intent, state):
     """下狱：朝臣 → 犯人。原版 `createTianLaoFanRen(role, crime)`。"""
     rid = _num(intent.get("target_role"))
-    roles = (state.get("roleManagr") or {}).get("dataMap") or []
-    idx = next((i for i, r in enumerate(roles)
-                if isinstance(r, dict) and r.get("id") == rid), None)
-    if idx is None:
+    if type(rid) is not int:
+        return False, "须指定朝臣编号"
+    idx, r = _find_role(state, rid)
+    if r is None:
         return False, f"查无此人（id={rid}）"
-    r = roles[idx]
     if r.get("type") == ROLE_TYPE_FAN_REN:
         return False, f"{r.get('name')} 已在狱中"
     if not (r.get("name") or "").strip():
         return False, "此人无姓名，不可下狱"
+    if not role_present(r) or r.get("state") not in (None, 0):
+        return False, "此人已离场或无法收押"
+    if r.get("type") == 1:
+        if reason := office_block(state, r):
+            return False, reason
+    else:
+        return False, "须选择在册朝臣"
+    if not _bind_order(intent, name=r["name"], office=r.get("guanzhi")):
+        return False, "此人名籍已变，请重新拟办"
     if len(_prisoners(state)) >= FANREN_MAX:
         return False, f"天牢已满（{FANREN_MAX} 人），须先开释或正法"
     cid = _num(intent.get("crime_id"))
     crimes = _crime_table()
-    if cid is None:
+    if type(cid) is not int:
         return False, "下狱须指定罪名（crime_id）"
     crime = next((c for c in crimes if c.get("id") == cid), None)
     if crime is None:
@@ -2167,13 +2624,18 @@ def _apply_fanren_shifang(intent, state, info):
        并在结算里如实写明「官位需另行任命」。
     """
     r = state["roleManagr"]["dataMap"][info["index"]]
+    log_custody(state, r, '开释', closed=True)
     r["state"] = ROLE_STATE_NORMAL
-    r["type"] = 1                      # 还原为朝臣（原版 reCreateOfficer）
+    if (r.get('zuolao_data') or {}).get('originType') == 2:
+        r['type'] = 2
+        r.pop('zuolao_data', None)
+        r.pop('tianLaoCheck', None)
+        intent['结算'] = {'开释': r['name'], '身份': '恢复原妃位，回宫'}
+        return info
+    r.update(type=1, guanzhi=0, zhiwu="", city=-1)
     r.pop("zuolao_data", None)
     r.pop("crimeName", None)
     r.pop("tianLaoCheck", None)
-    if r.get("city") in (-1, None):
-        r["city"] = 0
     intent["结算"] = {"开释": r.get("name"), "身份": "还原为朝臣",
                      "官位": "已随下狱清零，须另行任命"}
     return info
@@ -2182,6 +2644,7 @@ def _apply_fanren_shifang(intent, state, info):
 def _apply_fanren_chusi(intent, state, info):
     """正法：state→ON_DIE_PRISON（原版 11），名册保留（原版亦不 deleteRoleFromMap）。"""
     r = state["roleManagr"]["dataMap"][info["index"]]
+    log_custody(state, r, '正法', closed=True)
     r["state"] = ROLE_STATE_ON_DIE_PRISON
     intent["结算"] = {"正法": r.get("name"), "罪名": (r.get("zuolao_data") or {}).get("crimeName") or "—"}
     return info
@@ -2190,6 +2653,12 @@ def _apply_fanren_chusi(intent, state, info):
 def _apply_fanren_zhemo(intent, state, info):
     """折磨：忠诚/野心各 -3（原版十大酷刑无独立数值字段，取可复现的最小落点）。"""
     r = state["roleManagr"]["dataMap"][info["index"]]
+    r.setdefault("zuolao_data", {})["punishedMonth"] = _game_clock(state)
+    log_custody(state, r, '用刑')
+    # 首次建卷时 log_custody 会补发 caseNo。同步到奏本快照，来月复核仍可识别同一卷宗。
+    order = intent.get("_order")
+    if isinstance(order, dict):
+        order["case_no"] = (r.get("zuolao_data") or {}).get("caseNo")
     for k in ("zhongcheng", "yexin"):
         if isinstance(r.get(k), (int, float)):
             r[k] = max(0, r[k] - 3)
@@ -2210,14 +2679,20 @@ def _apply_fanren_shouya(intent, state, info):
     crime = info["crime"]
     uim = state.setdefault("UserInfoManager", {})
     lo, hi = (crime.get("huihe") or [6, 20])[:2]
-    stay = _num(uim.get("huihe")) + random.randint(int(lo), int(hi))
+    stay = _city_int(uim.get("huihe")) + random.randint(int(lo), int(hi))
+    intent.update(target_name=r["name"], target_role=r["id"])
+    r["custodyCount"] = _city_int(r.get("custodyCount")) + 1
     r["zuolao_data"] = {"chufaId": crime.get("id"), "type": crime.get("id"),
                         "stayTime": stay, "crimeName": crime.get("zuiming")}
+    office = r.get('zhiwu') or (_office_name(r['guanzhi']) if r.get('guanzhi') else '')
+    log_custody(state, r, '弹劾 · ' + str(intent.get('verdict')) if intent.get('action') == 'chufa_case' else '',
+                '免职 · ' + office if office else '', '收押')
     r["type"] = ROLE_TYPE_FAN_REN
     r["state"] = ROLE_STATE_ON_PRISON
     r["crimeName"] = crime.get("id")
     r["guanzhi"] = 0
     r["city"] = -1
+    r["zhiwu"] = ""
     r["tianLaoCheck"] = 0
     r["strong"] = 1
     intent["结算"] = {"下狱": r.get("name"), "罪名": crime.get("zuiming"),
@@ -2227,7 +2702,31 @@ def _apply_fanren_shouya(intent, state, info):
 def _validate_waijiao(intent, state):
     c = _find_country(state, intent.get("country"))
     if not c: return False, f"查无此国({intent.get('country')})"
-    if _num(c.get("waijiao")) > 0:
+    if intent.get("op") == "解除":
+        from diplomacy_cards import DiplomacyCards
+        pair = _relation_status(state, c)
+        if pair is None or not c.get("name"):
+            return False, f"与{c.get('name')}的关系名册异常，暂不能解除"
+        relation, favor = pair
+        if not relation or not favor:
+            return False, f"与{c.get('name')}当前无有效同盟或臣属关系"
+        diyi = _finite_nonnegative_number(c.get("_diyi"))
+        if diyi is None:
+            return False, "敌意资料异常，暂不能解除"
+        name = "同盟" if relation == 1 else "臣属"
+        if (intent.get("原关系", relation) != relation or intent.get("对象国", c["name"]) != c["name"]
+                or (intent.get("_approval_id") and "_order" not in intent)
+                or not _bind_order(intent, country=c["id"], name=c["name"], relation=relation,
+                                   start=c.get("relation_huihe"), favor=favor, diyi=diyi)):
+            return False, "对象国或原关系已变，请重新拟办解除"
+        quote = DiplomacyCards(state).quote(c, relation)
+        if quote.get("error"):
+            return False, quote["error"]
+        if quote["block"]:
+            return False, f"卡效限制，不能解除{name}（{quote['source']}）"
+        intent["御批指引"] = f"解除与{c['name']}的{name}，双方好感清零，对方敌意 {diyi}→{diyi+50}，不扣银、不耗时"
+        return True, {"国": c["name"], "关系": relation, "关系名": name, "敌意": diyi, "原约": intent["_order"]}
+    if _num(c.get("waijiao") or 0) > 0:
         return False, f"本月已与{c.get('name')}交涉，下月再议"
     intent["御批指引"] = f"遣使与{c['name']}交涉"
     return True, {"国": c["name"]}
@@ -2239,13 +2738,12 @@ def _validate_lianyin(intent, state):
     return True, {"国": c["name"]}
 
 def _validate_lianmeng(intent, state):
+    from diplomacy_cards import DiplomacyCards
     c = _find_country(state, intent.get("country"))
-    if not c: return False, "查无此国"
+    if not c or not c.get("name"): return False, "查无此国"
     diyi = _finite_nonnegative_number(c.get("_diyi"))
     if diyi is None:
-        return False, f"{c.get('name') or '该国'}敌意数值缺失或异常，暂不能结盟"
-    if diyi >= _DIYI_WAR:
-        return False, f"{c['name']}敌意{int(diyi)}≥{_DIYI_WAR}，须先修好至友善方可结盟"
+        return False, f"{c['name']}敌意数值缺失或异常，暂不能结盟"
     relation = _country_relation(state, c)
     if relation is None:
         return False, f"与{c['name']}的关系名册异常，暂不能结盟"
@@ -2253,8 +2751,38 @@ def _validate_lianmeng(intent, state):
         return False, f"与{c['name']}已缔结盟约"
     if relation == 2:
         return False, f"{c['name']}已是臣属，无需另缔盟约"
-    intent["御批指引"] = f"与{c['name']}结盟(尊敬30%/友善10%)"
-    return True, {"国": c["name"]}
+    quote = DiplomacyCards(state).quote(c, relation)
+    if quote.get("error"):
+        return False, quote["error"]
+    if intent.get("op") not in (None, "", "结盟", "皇威结盟"):
+        return False, "请选择普通结盟或皇威结盟"
+    paid = intent.get("op") == "皇威结盟"
+    if paid:
+        power = _finite_nonnegative_number((state.get("UserInfoManager") or {}).get("huangwei"))
+        if power is None or power < 200:
+            return False, "皇威结盟须有 200 皇威"
+        if not quote["paid"]:
+            return False, "皇威结盟卡效 1893 未生效或条件不符，请重新拟办"
+    elif not quote["forced"] and diyi >= _DIYI_WAR:
+        return False, f"{c['name']}敌意{int(diyi)}≥{_DIYI_WAR}，须先修好至友善方可结盟"
+    if (intent.get("对象国", c["name"]) != c["name"]
+            or not _bind_order(intent, country=c["id"], name=c["name"], diyi=diyi, paid=paid, cards=quote)):
+        return False, "结盟对象、敌意或卡效已变，请重新拟办"
+    tier, base = ("尊敬", 30) if diyi < 100 else ("友善", 10)
+    rate = max(0, min(100, base + quote["bonus"]))
+    favor = (12 if paid else 36) + quote["favor"]
+    if favor <= 0:
+        return False, "结盟好感数值异常"
+    if paid:
+        rule = "1893 皇威结盟，准奏时扣 200 皇威，直接成约"
+    elif quote["forced"]:
+        rule = "740 直接成约，不耗皇威"
+    else:
+        rule = f"{tier}成功率{rate}%，基础{base}%、卡效{quote['bonus']:+d}个百分点，不耗皇威"
+    source = quote["source"]
+    intent["御批指引"] = f"与{c['name']}结盟（{rule}，成约好感 {favor}）" + (f"，卡效 {source}" if source else "")
+    return True, {"国": c["name"], "判定": rule, "成功率": rate, "好感": favor,
+                  "直接": paid or quote["forced"], "皇威": 200 if paid else 0, "卡效": source}
 
 
 _DIYYI_DEADWAR = 950
@@ -2463,7 +2991,7 @@ def _validate_maoyi(intent, state):
     maoyi = c.get("maoyi")
     if isinstance(maoyi, list) and maoyi:
         return False, f"与{c['name']}已有商队在途"
-    if _num(c.get("waijiao")) > 0:
+    if _num(c.get("waijiao") or 0) > 0:
         return False, f"本月已与{c['name']}交涉，下月再议通商"
     intent["御批指引"] = f"与{c['name']}通商贸易"
     return True, {"国": c["name"]}
@@ -2471,7 +2999,7 @@ def _validate_maoyi(intent, state):
 def _validate_suoyao(intent, state):
     c = _find_country(state, intent.get("country"))
     if not c: return False, "查无此国"
-    if _num(c.get("suoyao")) > 0:
+    if _num(c.get("suoyao") or 0) > 0:
         return False, f"本月已向{c['name']}索贡，下月再议"
     intent["御批指引"] = f"遣使向{c['name']}索要进贡"
     return True, {"国": c["name"]}
@@ -2485,33 +3013,41 @@ def _validate_keju(intent, state):
         reason = harem.selection_block(state)
         if reason:
             return False, reason
+    if op == "kejv":
+        locks = state.get("EventLockMap") or {}
+        if (locks.get("dataCfg") or locks).get("keJuNum", 0):
+            return False, "本月已开科，请到吏部查看新科进士"
     if op not in ("kejv", "xuanxiu"):
         return False, "op 须为 kejv（科举）或 xuanxiu（选秀）"
-    intent["御批指引"] = "开科举" if op == "kejv" else "开选秀"
+    intent["御批指引"] = "科举录取三名进士入吏部赋闲名册，每月一次" if op == "kejv" else "开选秀"
     return True, {"op": op}
 
-def _validate_anquan(intent, state):
-    """宫禁安检（`safeCheck`）—— 原版语义与重建版**相反**（考据见 docs/orig_deep/17 §18）：
-
-    原文 `n = 3 + (safeCheck > 0 ? 10 : 0)` 是**提高** `officerMayBetray` 的触发率；
-    真正降风险的是另一条：`safeCheck === 0 && 忠诚均值 < 50` → 每月必出一次 spyEvent。
-    即：安检是「有代价的排查」，会惊动百官；不做安检才在忠诚低迷时留下暗杀口子。
-    此前重建版写「降谋反风险」，并允许无限续，两者都不对。
-    """
+def security_check_status(state):
+    """宫禁安检只按 monthly.step_lockmap 的回合计数显示和限频。"""
     uim = state.get("UserInfoManager") or {}
     raw = uim.get("safeCheck")
-    sc = 0 if raw is None else _finite_nonnegative_number(raw)
+    # 仅数值计数器会在月结时递减。不能把旧档的文本当成正在倒计时。
+    sc = 0 if raw is None else (_finite_nonnegative_number(raw)
+                                if isinstance(raw, (int, float)) else None)
+    if sc is not None and sc != int(sc):
+        sc = None
+    elif sc is not None:
+        sc = int(sc)
     if sc is None:
-        return False, "宫禁安检剩余回合资料异常，暂不能下令"
-    if sc > 0:
-        return False, f"宫禁已在进行安检（safeCheck={sc}），尚未结束，不可重复下令"
-    loy = [r.get("zhongcheng") for r in (state.get("roleManagr") or {}).get("dataMap") or []
-           if isinstance(r, dict) and r.get("guanzhi") and isinstance(r.get("zhongcheng"), (int, float))]
-    avg = round(sum(loy) / len(loy)) if loy else 100
-    intent["御批指引"] = (f"紫禁城安检 6 回合：期间百官惶恐"
-                         f"（`safeCheck>0` 会提高叛变触发率）；"
-                         f"不做安检时，若百官均忠<50 则每月必遇刺杀（现均忠 {avg}）")
-    return True, {"avg_loyalty": avg}
+        notice = "宫禁安检剩余回合资料异常，暂不能下令。"
+    elif sc > 0:
+        notice = f"宫禁安检尚余 {sc} 回合，尚未结束，不可重复下令。"
+    else:
+        notice = "当前未启用安检，可拟办。"
+    return {"remaining": sc, "notice": notice, "rule": SECURITY_CHECK_RULE}
+
+
+def _validate_anquan(intent, state):
+    status = security_check_status(state)
+    if status["remaining"] != 0:
+        return False, status["notice"]
+    intent["御批指引"] = status["rule"]
+    return True, {}
 
 # ── 上朝仪式 ──
 # 原版口径（game_raw/main.min.js → MainManager.xuanZhengDian），逐条搬：
@@ -2555,8 +3091,7 @@ def _validate_shangchao(intent, state):
             if tili < _TILI_EXHAUSTED:
                 return False, f"体力不足（{int(tili)}<{_TILI_EXHAUSTED}），请皇上保重龙体"
             return False, f"身体不适，无法进行早朝（体力 {int(tili)}<{_TILI_NO_COURT}）"
-    intent["御批指引"] = ("临朝升殿:体力-15、健康-10、快乐-10;"
-                         "今日不宜再临朝,当回合亦不可休息/游园")
+    intent["御批指引"] = "临朝消耗体力 15、健康 10、快乐 10。退朝后本月不能再次升殿。"
     return True, {}
 
 
@@ -2580,7 +3115,7 @@ def _validate_tuichao(intent, state):
     uim = state.get("UserInfoManager") or {}
     if (uim.get("shangChao") or 0) != 1:
         return False, "尚未升殿，无朝可退"
-    intent["御批指引"] = "散朝归宫：time +1，scene 回宫城"
+    intent["御批指引"] = "结束朝会，返回宫城。"
     return True, {}
 
 
@@ -2600,7 +3135,8 @@ def _find_army(state, aid):
             continue
         for item in (grp.get("junTuanMap") or []):
             d = (item or {}).get("data") if isinstance(item, dict) else None
-            if isinstance(d, dict) and d.get("id") == aid:
+            if (isinstance(d, dict) and d.get("id") == aid
+                    and d.get("guishu", grp.get("countryId", 1)) == 1):
                 return d
     return None
 
@@ -2614,12 +3150,49 @@ def _war_gates(a):
     return _mv.army_brief(a)["不可战因"]
 
 
-def _validate_chuzheng(intent, state):
-    """出征（原版 `ChuZhengUI` → `JunTuanManager.isAllowWar` 六道闸）。
+def _bind_campaign(intent, army, city, **extra):
+    """拟办和复核共用。编号防同名替换，兵额确保预告与实际战前一致。"""
+    return _bind_order(intent, army_id=army["id"], army=army.get("name") or army.get("roleName"),
+                       captain=army.get("roleId"), troops=army.get("jundui"),
+                       city_id=city["id"], city=city.get("name"), country=city.get("guishu"),
+                       garrison=city.get("jundui"), **extra)
 
-    重建版无战斗引擎，故本动作**只出御批指引**（`_GUIDE_ONLY_ACTIONS`）：
-    校验六闸 + 目标城，给出「照此办理」的步骤与回合上限。
-    """
+
+def _validate_reinforce(intent, state):
+    import war
+    aid, cid = _num(intent.get("army_id")), _num(intent.get("city_id"))
+    army = _find_army(state, aid) if type(aid) is int else None
+    city = war.find_city(state, cid) if type(cid) is int else None
+    if not army or not city or type(city.get("guishu")) is not int or city["guishu"] != 1:
+        return False, "请选择本国军团及本国城池"
+    current, limit, garrison = (_num(army.get("jundui")), _num(army.get("maxjundui")),
+                                _num(city.get("jundui")))
+    if not all(type(n) is int and n >= 0 for n in (current, limit, garrison)):
+        return False, "军团兵额或驻军记录异常，无法调兵"
+    count = min(limit - current, garrison)
+    if count <= 0:
+        return False, "军团已满编或城内没有可调驻军"
+    if not _bind_campaign(intent, army, city, amount=count, capacity=limit):
+        return False, "供兵城、兵额或军团已变，请重新拟办"
+    intent["御批指引"] = (f"从{city['name']}（城号 {cid}）拨兵 {count:,} 人，驻军 {garrison:,} → {garrison-count:,}，"
+                        f"{army.get('name') or army.get('roleName')} {current:,} → {current+count:,}，耗一时辰")
+    return True, dict(army=aid, city=cid, count=count)
+
+
+def _apply_reinforce(intent, state, info):
+    import war
+    city = war.find_city(state, info["city"])
+    army = _find_army(state, info["army"])
+    army["jundui"] = _num(army["jundui"]) + info["count"]
+    city["jundui"] = _num(city["jundui"]) - info["count"]
+    intent["结算"] = {"战报": f"{city['name']}调兵 {info['count']:,} 人入{intent['_order']['army']}",
+                     "补兵": info["count"], "军团现兵": army["jundui"], "城内余兵": city["jundui"]}
+    war.record_campaign(state, intent, army, city, "补兵")
+    return info
+
+
+def _validate_chuzheng(intent, state):
+    """按舆图六闸验兵，交 battle 推演野战。"""
     aid = _num(intent.get("army_id"))
     if isinstance(aid, bool) or not isinstance(aid, int):
         return False, "出征须指定军团（army_id）"
@@ -2633,22 +3206,61 @@ def _validate_chuzheng(intent, state):
     tgt = _num(intent.get("city_id"))
     if isinstance(tgt, bool) or not isinstance(tgt, int):
         return False, "出征须指定目标城池（city_id）"
-    city = next((c for c in (state.get("cityMap") or [])
-                 if isinstance(c, dict) and c.get("id") == tgt), None)
+    import war
+    city = war.find_city(state, tgt)
     if city is None:
         return False, f"查无此城(id={tgt})"
+    if not _bind_campaign(intent, a, city):
+        return False, "主将、兵力或目标城已变，请重新拟办"
     if _num(city.get("guishu")) == 1:
         return False, f"{city.get('name')} 已是我国属地，无须出征"
     import mapview as _mv
     intent["御批指引"] = (
         f"遣 {a.get('name') or a.get('roleName')} 率军出征 {city.get('name')}"
-        f"（兵 {_num(a.get('jundui')):,}、士气 {_num(a.get('shiqi'))}）；"
-        f"行军力 {_num(a.get('moveForce'))}，最多 {_mv.MAX_FIGHT_ROUNDS} 回合"
+        f"（城号 {tgt}），我军 {_num(a.get('jundui')):,} 对守军 {_city_int(city.get('jundui')):,}，"
+        f"士气 {_num(a.get('shiqi'))}。野战最多 {_mv.MAX_FIGHT_ROUNDS} 轮，耗一时辰。"
+        "双方可能损兵至全灭，城池归属不变，破敌后仍须攻城"
     )
     intent["战事"] = {"军团": a.get("name"), "目标": city.get("name"),
                      "上限回合": _mv.MAX_FIGHT_ROUNDS,
                      "守军": _num(city.get("jundui"))}
     return True, {"army": aid, "city": tgt}
+
+
+def _apply_chuzheng(intent, state, info):
+    """出征削减守军，攻城才改变归属。按存档总兵力合并为双方主阵。"""
+    import battle, mapview, war
+    army = _find_army(state, info["army"])
+    city = war.find_city(state, info["city"])
+    difficulty = max(1, _city_int(state["UserInfoManager"].get("nandu"), 3))
+
+    def formation(row, mine, leader):
+        kind = row.get("bingzhong", row.get("_bingzhong", 0))
+        if not battle.bingzhong_hp(kind):
+            kind = 0
+        count = max(0, _city_int(row.get("jundui")))
+        if not battle.bingzhong_hp(kind):
+            raise ValueError("缺少兵种数据，无法推演战事")
+        return battle.units_from_juntuan({"generals": [{"bingzhong": kind, "jundui": count}],
+                                          "shiqi": _city_int(row.get("shiqi"), 100)},
+                                         mine, difficulty, lambda _: leader)
+
+    _, leader = _find_role(state, army.get("roleId"))
+    atk = formation(army, True, leader)
+    defense = formation(city, False, war.zongbing_of(state, city))
+    fight = battle.simulate(atk, defense, difficulty, round_limit=mapview.MAX_FIGHT_ROUNDS)
+    remaining = battle.settlement_units(fight["units"], True, difficulty)
+    result = {battle.RESULT_WIN: "破敌", battle.RESULT_LOSE: "败退"}.get(fight["result"], "相持撤军")
+    report = {"战报": f"{army.get('name') or army.get('roleName')}出征{city['name']}，{result}",
+              "交锋": f"{len(fight['rounds'])} 轮"}
+    for label, row, unit in zip(("我军", "守军"), (army, city), remaining):
+        before = max(0, _city_int(row.get("jundui")))
+        row["jundui"] = min(before, unit["兵数"])
+        report[label] = f"{before:,} → {row['jundui']:,}"
+    report["城池"] = "仍归原主，可另行攻城"
+    intent["结算"] = report
+    war.record_campaign(state, intent, army, city, result)
+    return info
 
 
 def _validate_gongcheng(intent, state):
@@ -2681,10 +3293,14 @@ def _validate_gongcheng(intent, state):
         return False, f"{city.get('name')} 已是我国属地，无须攻城"
 
     fc = war.forecast(state, city)
+    if not _bind_campaign(intent, a, city, weights=fc["权重"], defender=fc["总兵"]):
+        return False, "主将、兵力、守将或目标城已变，请重新拟办"
     intent["御批指引"] = (
-        f"攻 {city.get('name')}：我军 {_num(a.get('jundui')):,} 对守军 {fc['守军']:,}"
-        f"（总兵 {fc['总兵'] or '缺'} 武{fc['总兵武力']}/智{fc['总兵智力']}）；"
-        f"惨败 {fc['概率']['惨败']}% / 普通 {fc['概率']['普通']}% / 简单 {fc['概率']['简单']}%"
+        f"{a.get('name') or a.get('roleName')}攻 {city.get('name')}（城号 {tgt}），耗一时辰。"
+        f"我军 {_num(a.get('jundui')):,} 对守军 {fc['守军']:,}"
+        f"（总兵 {fc['总兵'] or '缺'} 武{fc['总兵武力']}/智{fc['总兵智力']}）。"
+        f"惨败 {fc['概率']['惨败']}% / 普通 {fc['概率']['普通']}% / 简单 {fc['概率']['简单']}%。"
+        "双方依次保留六成、七成、八成兵力，只有普通或简单胜利才取城"
     )
     intent["战事"] = {"军团": a.get("name"), "目标": city.get("name"), **fc}
     return True, {"army": aid, "city": tgt, "forecast": fc}
@@ -2719,10 +3335,11 @@ def _apply_gongcheng(intent, state, info):
         "结果": outcome,
         "权重": w,
         "我军": f"{r['我军']['前']:,} → {r['我军']['后']:,}",
-        "守军": f"{r['守军']['前']:,} → {r['守军']['后']:,}（折损 {r['守军']['折损']:,}）",
+        "守军": f"{r['守军']['前']:,} → {r['守军']['后']:,}（实减 {r['守军']['前'] - r['守军']['后']:,}）",
         "归属": r["归属"],
         "备注": note.lstrip("；"),
     }
+    war.record_campaign(state, intent, a, city, outcome)
     return info
 
 
@@ -2833,6 +3450,8 @@ def _apply_linxing(intent, state, info):
     if isinstance(uim0.get("linxing_num"), (int, float)):
         uim0["linxing_num"] = int(uim0["linxing_num"]) + 1
     intent["结算"] = {"快乐": kuai, "宠爱": chong, "健康损": jian, "体力": "+20"}
+    if royal_story.conception(state, role):
+        intent["结算"].update(喜讯="有孕，宠爱另加 35")
     return info
 
 
@@ -2890,7 +3509,9 @@ def _apply_lihou(intent, state, info):
     uim["liHou"] = 1
     if info.get("fee"):
         _spend(uim, info["fee"])
+    from royal_identity import change_queen_children
     intent["结算"] = {"立后": new.get("name"), "宠爱": "+100", "势力": "+25",
+                     "宗室身份": change_queen_children(zongren_children(state), old, new),
                      "册封礼": info["fee"], "册宝": "已授予新后",
                      "旧后": f"{old_name}降为贵嫔，宠爱减100" if old_name else "中宫新立"}
     return info
@@ -2921,30 +3542,8 @@ def _apply_feihou(intent, state, info):
     return info
 
 def _apply_chuzhen(intent, state, info):
-    """出诊：记 `chuZhenData`（原版字段名逐字对齐，24 回合过期）。
-
-    原版记录形如：
-      {"id":1,"taiYi":47,"illId":312,"bingState":0,"time":"盛乾 1年 三月-春 清晨 ",
-       "info":"...","pi":false,"huihe":22}
-    ⚠ 是 `taiYi` / `illId`，**不是** `taiyi` / `target`（审查 A 的 S3：
-      字段名写错会让「御医已在出诊」的判定永远读不到 → 同一御医可无限重复派出）。
-    """
-    cz = state.setdefault("chuZhenData", [])
-    if isinstance(cz, list):
-        uim = state.get("UserInfoManager") or {}
-        target_id = _num(intent.get("target_role"))
-        cz.append({
-            "id": (max([_num(x.get("id")) for x in cz if isinstance(x, dict)] or [0]) + 1),
-            "taiYi": _num(intent.get("taiyi")),
-            "illId": target_id,
-            "bingState": 0,
-            "time": f"{uim.get('_nianhao') or ''} {_num(uim.get('year'))}年 "
-                    f"{_num(uim.get('month'))}月-{uim.get('season') or ''}",
-            "info": intent.get("御批指引", ""),
-            "pi": False,
-            "huihe": 24,
-        })
-    return info
+    import medical
+    return medical.dispatch(intent, state, info)
 
 def _apply_zhaomu(intent, state, info):
     """征召御医：由原版角色生成器创建一名真实太医并收入名册。
@@ -2955,8 +3554,7 @@ def _apply_zhaomu(intent, state, info):
     import rolegen
 
     roles = (state.setdefault("roleManagr", {})).setdefault("dataMap", [])
-    cur = sum(1 for r in roles if isinstance(r, dict) and r.get("type") == RT_TAIYI
-              and (r.get("shouming") or 1) > 0)
+    cur = sum(1 for r in roles if role_present(r) and r.get("type") == RT_TAIYI)
     if cur >= 10:
         raise ValueError(f"太医已满十人（现有 {cur}），无可再征")
 
@@ -3011,7 +3609,7 @@ def _apply_diplomacy(intent, state, info):
         return intent
     act = intent.get("action")
     name = c.get("name")
-    diyi = int(c.get("_diyi") or 0)
+    diyi = _num(c.get("_diyi") or 0)
     msg = {}
 
     if act == "lianyin":
@@ -3022,28 +3620,35 @@ def _apply_diplomacy(intent, state, info):
             c["_diyi"] = diyi + 100
             msg = {"联姻": f"{name}拒婚", "敌意": f"{diyi}→{c['_diyi']}"}
     elif act == "waijiao":
-        c["waijiao"] = 1
-        msg = {"交涉": f"遣使与{name}交涉", "本月外交": "已用"}
+        if intent.get("op") == "解除":
+            _end_country_relation(state, c)
+            c["_diyi"] = info["敌意"] + 50
+            msg = {"解除关系": f"与{name}的{info.get('关系名', '外交')}已解除",
+                   "敌意": f"{info['敌意']}→{c['_diyi']}", "双边关系": "普通，好感 0"}
+        else:
+            c["waijiao"] = 1
+            msg = {"交涉": f"遣使与{name}交涉", "本月外交": "已用"}
     elif act == "lianmeng":
-        # 项目未接卡牌层，按原版无卡普通路线结算：尊敬 30%、友善 10%，
-        # 成约写双边好感 36，失败不改关系；普通路线不消耗皇威。
-        if diyi >= _DIYI_WAR:
-            return intent
-        tier = "尊敬" if diyi < 100 else "友善"
-        rate = 30 if tier == "尊敬" else 10
-        roll = random.randrange(100)
-        if roll < rate:
-            _set_country_relation(state, c, 1, 36)
+        roll = None if info["直接"] else random.randrange(100)
+        decision = info["判定"] + (f"，掷得{roll}" if roll is not None else "")
+        if roll is None or roll < info["成功率"]:
+            _set_country_relation(state, c, 1, info["好感"])
             uim = state.setdefault("UserInfoManager", {})
             relation_round = _finite_nonnegative_number(uim.get("huihe"))
             if relation_round is not None:
                 c["relation_huihe"] = relation_round
-            msg = {"结盟": f"与{name}结盟", "好感": 36,
-                   "判定": f"{tier}成功率{rate}%，掷得{roll}"}
+            c["old_lianmeng"] = 1
+            c["lianMengTimes"] = _city_int(c.get("lianMengTimes")) + 1
+            msg = {"结盟": f"与{name}结盟", "好感": info["好感"], "判定": decision}
+            if info["皇威"]:
+                before = _finite_nonnegative_number(uim.get("huangwei"))
+                uim["huangwei"] = before - info["皇威"]
+                msg["皇威"] = f"{before}→{uim['huangwei']}"
         else:
             msg = {"结盟": f"{name}希望保持中立，目前并不想与任何外国势力联盟。",
-                   "关系": "未变",
-                   "判定": f"{tier}成功率{rate}%，掷得{roll}"}
+                   "关系": "未变", "判定": decision}
+        if info["卡效"]:
+            msg["卡效"] = info["卡效"]
     elif act == "chenshu":
         # 原版：校验通过后只写双方关系 [2,36] 与关系元数据，不改敌意。
         _set_country_relation(state, c, 2, 36)
@@ -3111,9 +3716,18 @@ def apply(intent, state, check=None):
     before_intent = deepcopy(intent)
     try:
         info = _apply_inner(intent, state, check)
+        if (state.get('G_Global') or {}).get('xtwd_data'):
+            import xingdou
+            xingdou.action_progress(state, before, intent)
         # 体力归零 → 晕倒惩罚（原版 tiLiPunish），与动作和时间一起提交。
         _charge_faint(intent, state)
         _charge_time(intent, state)
+        if intent.get("action") == "chuzhen" and "月结" in intent["结算"]:
+            receipt = intent["结算"]
+            result = next((r.get("result") for r in state.get("chuZhenData", [])
+                           if r.get("id") == receipt["诊单"]), None)
+            if result:
+                receipt["病况"] = f"{result['before']} → {result['after']}，{result['status']}"
         _sync_study_outcome(intent, state)
         return info
     except Exception:
@@ -3170,10 +3784,20 @@ def _apply_inner(intent, state, check=None):
         APPLIERS   有专属函数：后宫 / 衙门 / 外交 / 攻城 / 上朝 / 休息 …
         其它       通用属性写回（`adjust_*`），由 `_apply_role_attr` 处理
     """
-    if check is not None and intent.get("action") in ("lihou", "feihou", "hg_quanli"):
+    if check is not None and (intent.get("action") == "lianmeng" or
+                              (intent.get("action") == "waijiao" and intent.get("op") == "解除")):
         ok, info = validate(intent, state)
         if ok and info != check:
-            raise ValueError("宫籍或册宝归属有变，请重新核对")
+            raise ValueError("外交对象或条件已变，请重新核对")
+    elif check is not None and intent.get("action") in ("reinforce", "chuzheng", "gongcheng"):
+        ok, info = validate(intent, state)
+        if ok and info != check:
+            raise ValueError("军情已变，请重新核对军团和城池")
+    elif check is not None and intent.get("action") in ("lihou", "feihou", "hg_quanli", "royal_rite", "zeshi", "chuzhen",
+                                                        "chajan", "fanren_shifang", "fanren_chusi", "fanren_zhemo"):
+        ok, info = validate(intent, state)
+        if ok and info != check:
+            raise ValueError("名籍、病况或册宝归属有变，请重新核对")
     else:
         ok, info = validate(intent, state) if check is None else (True, check)
     if not ok:
@@ -3207,14 +3831,11 @@ def _apply_role_attr(intent, state, info):
 
 
 def _apply_anquan_check(intent, state, info):
-    """宫禁安检：原版 `safeCheck` 是「安检剩余回合」，>0 期间百官惶恐（提高叛变触发率）。
-
-    朱批一次置 6 回合；结束后归 0，才轮到「均忠<50 → 每月刺杀」那条口子。
-    """
+    """朱批启动计时，月结负责递减。"""
     uim = state.setdefault("UserInfoManager", {})
-    uim["safeCheck"] = 6
-    intent["结算"] = {"安检": "已遣禁军彻查宫禁（6回合）",
-                     "效果": "期间百官惶恐，叛变触发率上升"}
+    uim["safeCheck"] = SECURITY_CHECK_TURNS
+    intent["结算"] = {"安检": f"已启动宫禁安检，为期 {SECURITY_CHECK_TURNS} 回合。",
+                     "效果": "每次月结减 1 回合，期间不可重复下令。"}
     return info
 
 
@@ -3230,6 +3851,14 @@ def _apply_kejuxuanju(intent, state, info):
     if op == "xuanxiu":
         import harem
         intent["结算"].update(harem.begin_selection(state))
+    else:
+        import rolegen
+        creator = rolegen.Creator(state)
+        graduates = [creator.create(1) for _ in range(3)]
+        for role in graduates:
+            role.update(guanzhi=0, city=-1, zhiwu="", state=0)
+        intent["结算"]["新科进士"] = "、".join(r["name"] for r in graduates)
+        elm["graduates"] = [r["id"] for r in graduates]
     return info
 
 
@@ -3261,12 +3890,14 @@ VALIDATORS = {
     "faction_action": _validate_faction,
     "adjust_rank": _validate_rank,
     "caipan_buy": _validate_caipan,
+    "caipan_sell": _validate_caipan_sell,
     "yiguan_intel": _validate_intel,
     "linxing": _validate_linxing,
     "xiuxi": _validate_rest,
     "shuiyitian": _validate_rest,
     "youyuan": _validate_rest,
     "chuzheng": _validate_chuzheng,
+    "reinforce": _validate_reinforce,
     "gongcheng": _validate_gongcheng,
     "lihou": _validate_lihou,
     "feihou": _validate_feihou,
@@ -3274,6 +3905,7 @@ VALIDATORS = {
     "chuzhen": _validate_chuzhen,
     "zhaomu_taiyi": _validate_zhaomu,
     "lianyao": _validate_lianyao,
+    "royal_rite": royal_story.validate,
     "zeshi": _validate_zeshi,
     "lichu": _validate_lichu,
     "chajan": _validate_chajan,
@@ -3335,6 +3967,7 @@ APPLIERS = {
     "adjust_tax": _apply_tax,
     "adjust_rank": _apply_rank,
     "caipan_buy": _apply_caipan,
+    "caipan_sell": _apply_caipan_sell,
     "yiguan_intel": _apply_intel,
     # 休息三路
     "xiuxi": _apply_rest,
@@ -3344,16 +3977,18 @@ APPLIERS = {
     "anquan_check": _apply_anquan_check,
     "kejuxuanju": _apply_kejuxuanju,
     "select_consort": _apply_select_consort,
+    "royal_rite": royal_story.apply,
     "zeshi": _apply_zeshi,
     # 路线甲/乙：不落档
-    "appoint": NOOP,
-    "dismiss": NOOP,
-    "faction_action": NOOP,
-    "chuzheng": NOOP,
-    "chajan": NOOP,
-    "paiqian_yushi": NOOP,
+    "appoint": _apply_office,
+    "dismiss": _apply_office,
+    "faction_action": _apply_faction,
+    "chuzheng": _apply_chuzheng,
+    "reinforce": _apply_reinforce,
+    "chajan": _apply_chajan,
+    "paiqian_yushi": _apply_paiqian,
     "zongren": NOOP,
-    "lianyao": NOOP,
+    "lianyao": _apply_lianyao,
 }
 
 

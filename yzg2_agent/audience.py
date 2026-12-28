@@ -58,6 +58,9 @@ def _minister(row: dict | None) -> bool:
 
 
 def _eligible(row, venue):
+    if venue == "zongren":
+        import actions
+        return bool(actions.zongren_children({"roleManagr": {"dataMap": [row]}}))
     if venue == "city":
         return (is_present(row) and row.get("type") == 8
                 and row.get("state") not in (7, 11, "7", "11")
@@ -208,11 +211,11 @@ def settle(ticket: str, role: str, slot: str) -> dict:
                 record["result"] = {**_failed("召对人物身份已变或已离场，本场结束，未额外耗时。"),
                                     "expired": True}
                 return deepcopy(record["result"])
-            if record["venue"] == "city":
+            if record["venue"] in ("city", "zongren"):
                 import timesys
                 elapsed = timesys.elapse(deep)
                 result = {"ok": True, "settled": True, "id": record["rid"],
-                          "role": current["name"], "venue": "city", "deltas": {},
+                          "role": current["name"], "venue": record["venue"], "deltas": {},
                           "时辰": {"名": elapsed["时辰名"], "跨天": elapsed["跨天"],
                                   "今日剩余": elapsed["今日剩余"]}}
                 if elapsed.get("月结"):

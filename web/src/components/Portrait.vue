@@ -2,7 +2,7 @@
   <div class="portrait" :class="[state, { 'is-ready': ready }]" :aria-busy="!ready">
     <div class="portrait-figure" :class="{ ready }">
       <img v-if="cur" :key="cur" :src="cur" :alt="name" decoding="async" draggable="false" @load="onImageLoad" @error="onImageError" />
-      <div v-else class="ink-fallback" role="img" :aria-label="`${name || '此人'}的虚位`">
+      <div v-else class="ink-fallback" role="img" :aria-label="(name || '此人') + '的肖像暂缺'">
         <span class="ink-char" aria-hidden="true">{{ (name || '？')[0] }}</span>
       </div>
       <div v-if="!cur || !isCut" class="vignette"></div>
