@@ -176,19 +176,27 @@ function createWindow() {
         console.log('SMOKE_RESULT ' + JSON.stringify(out))
 
         const shot = process.env.YZG2_SMOKE_SHOT
+        let shotWritten = false
         if (shot) {
           // 等场景图/立绘加载完再截（did-finish-load 时图还没画出来，会截到白图）
           await new Promise(r => setTimeout(r, 2500))
           const img = await mainWindow.webContents.capturePage()
-          fs.writeFileSync(shot, img.toPNG())
+          const png = img.toPNG()
+          const tmpShot = shot + '.tmp'
+          fs.writeFileSync(tmpShot, png)
+          fs.renameSync(tmpShot, shot)
+          shotWritten = fs.existsSync(shot) && fs.statSync(shot).size > 0
           console.log('SMOKE_SHOT ' + shot)
         }
         // Stop only after the screenshot; detached taskkill keeps the child
         // server from holding the portable launcher's stdout pipe open.
         stopSidecar()
         const ok = out && out.ok && out.count === 5 && out.seats === 5 && out.sceneViaSidecar
+        if (shot && !shotWritten) {
+          console.log('SMOKE_SHOT_FAILED ' + shot)
+        }
         if (mainWindow) mainWindow.destroy()
-        app.exit(ok ? 0 : 1)
+        app.exit(ok && (!shot || shotWritten) ? 0 : 1)
       } catch (e) {
         console.log('SMOKE_RESULT ' + JSON.stringify({ ok: false, error: String(e) }))
         stopSidecar()

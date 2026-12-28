@@ -82,6 +82,20 @@ pnpm install --frozen-lockfile
 pnpm run build
 ```
 
+## Windows x64 预览包
+
+请在未放入外部数据包的公开仓库副本中构建，使用 Windows x64、Python 3.12、Node.js 22 和 pnpm 9。以下命令从仓库根目录运行。
+
+~~~powershell
+pnpm --dir web install --frozen-lockfile
+pnpm --dir desktop install --frozen-lockfile
+py -3.12 -m pip install pyinstaller==6.16.0
+py -3.12 -X utf8 -B tools/build_public_portable.py
+py -3.12 -X utf8 -B tools/smoke_public_portable.py
+~~~
+
+压缩包与校验文件位于 release 目录。启动检查在临时用户目录解压并启动应用，检查演示存档、五席渲染、后台响应和压缩包内容。生成的本机日志和截图仅供排查。
+
 ## 新动作接入清单
 
 1. 在动作注册表中声明动作与所需权限；

@@ -1,7 +1,7 @@
 {
   "name": "chaotang-desktop",
   "private": true,
-  "version": "0.1.0-pre.1",
+  "version": "0.1.0-pre.2",
   "main": "main.js",
   "description": "朝堂 · Chaotang 本地桌面壳（Electron）",
   "scripts": {

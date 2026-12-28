@@ -9,7 +9,7 @@
 <img src="docs/assets/chaotang-hero.png" alt="Five ministers await an audience in the imperial court, in an ink-wash panorama" width="100%" />
 
 [![CI](https://github.com/1dddd1113sc/chaotang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/1dddd1113sc/chaotang/actions/workflows/ci.yml)
-[![Pre-release](https://img.shields.io/badge/release-v0.1.0--pre.1-d4af69.svg)](https://github.com/1dddd1113sc/chaotang/releases/tag/v0.1.0-pre.1)
+[![Pre-release](https://img.shields.io/badge/release-v0.1.0--pre.2-d4af69.svg)](https://github.com/1dddd1113sc/chaotang/releases/tag/v0.1.0-pre.2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4af69.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3670A0.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
@@ -23,9 +23,13 @@
 
 **Chaotang (朝堂)** is an open-source, multi-agent game engine for historical strategy simulations. Five AI ministers use tools to look up facts and draft proposals. You decide whether to approve them. The engine checks what has changed since they were written. **The new chancellor inherits the office, not the signature.**
 
-This is the [`v0.1.0-pre.1` public technical preview](https://github.com/1dddd1113sc/chaotang/releases/tag/v0.1.0-pre.1): reproducible engine source, architecture notes, and verification examples without restricted reference data or original game assets.
+This is the [`v0.1.0-pre.2` public technical preview](https://github.com/1dddd1113sc/chaotang/releases/tag/v0.1.0-pre.2): reproducible engine source, architecture notes, and verification examples without restricted reference data or original game assets.
 
 > **Keywords**: AI-native games · multi-agent simulation · agent game engine · historical strategy · LLM games · human-in-the-loop · verifiable agents · local-first · open-source game engine
+
+**[Download the Windows x64 portable ZIP](https://github.com/1dddd1113sc/chaotang/releases/download/v0.1.0-pre.2/Chaotang-0.1.0-pre.2-Windows-x64.zip)** · [SHA-256](https://github.com/1dddd1113sc/chaotang/releases/download/v0.1.0-pre.2/Chaotang-0.1.0-pre.2-Windows-x64.sha256)
+
+Extract the entire archive and run `Chaotang\chaotang.exe`. This preview is unsigned. It creates a synthetic demo when no saves exist. Full campaigns and artwork require a [compatible data pack](docs/DATA_PACK.md).
 
 ## Character audiences
 

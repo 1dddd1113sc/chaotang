@@ -9,7 +9,7 @@
 <img src="docs/assets/chaotang-hero.png" alt="五位朝臣在殿中候旨的水墨长卷" width="100%" />
 
 [![CI](https://github.com/1dddd1113sc/chaotang/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/1dddd1113sc/chaotang/actions/workflows/ci.yml)
-[![Pre-release](https://img.shields.io/badge/release-v0.1.0--pre.1-d4af69.svg)](https://github.com/1dddd1113sc/chaotang/releases/tag/v0.1.0-pre.1)
+[![Pre-release](https://img.shields.io/badge/release-v0.1.0--pre.2-d4af69.svg)](https://github.com/1dddd1113sc/chaotang/releases/tag/v0.1.0-pre.2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4af69.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3670A0.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
@@ -23,9 +23,13 @@
 
 **朝堂（Chaotang）**是一套面向历史策略游戏的开源多智能体引擎。五位 AI 大臣可以查国情、答问、拟奏。你决定是否准奏，规则引擎再核对眼下的朝局。**新相有权议税，却不能替前任署名。**
 
-当前为 [`v0.1.0-pre.1` 公开技术预览版](https://github.com/1dddd1113sc/chaotang/releases/tag/v0.1.0-pre.1)：开放可复现的引擎源码、架构文档与验证样例，不附带受限参考数据或原版游戏素材。
+当前为 [`v0.1.0-pre.2` 公开技术预览版](https://github.com/1dddd1113sc/chaotang/releases/tag/v0.1.0-pre.2)：开放可复现的引擎源码、架构文档与验证样例，不附带受限参考数据或原版游戏素材。
 
 > **关键词**：AI 原生游戏 · 多智能体游戏 · Agent 游戏引擎 · 历史策略游戏 · 大模型游戏 · 人机协同决策 · 可验证 Agent · 本地优先 · 开源游戏引擎
+
+**[下载 Windows x64 免安装包](https://github.com/1dddd1113sc/chaotang/releases/download/v0.1.0-pre.2/Chaotang-0.1.0-pre.2-Windows-x64.zip)** · [校验值、首次启动与演示说明](docs/releases/v0.1.0-pre.2.md)
+
+完整解压后运行 `Chaotang\chaotang.exe`。程序未经代码签名。没有存档时会自动创建合成演示档。完整开局及画面需要自备[兼容数据包](docs/DATA_PACK.md)。
 
 ## 人物召对
 
